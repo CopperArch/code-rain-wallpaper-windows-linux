@@ -28,6 +28,13 @@ sealed class Settings
     // cubes
     public double CubeCount { get; set; } = 3;
     public double CubeSize { get; set; } = 100;
+    // each cube's own share of that size
+    public double Cube1Size { get; set; } = 100;
+    public double Cube2Size { get; set; } = 100;
+    public double Cube3Size { get; set; } = 100;
+    public double Cube4Size { get; set; } = 100;
+    public double Cube5Size { get; set; } = 100;
+    public double Cube6Size { get; set; } = 100;
     public double CubeSpin { get; set; } = 100;
     public CubeMove CubeMove { get; set; } = CubeMove.Still;
     public double CubeSpeed { get; set; } = 100;
@@ -65,6 +72,24 @@ sealed class Settings
     public HashSet<string> Randomised { get; set; } = new();
     public double RandomEvery { get; set; } = 30;
 
+    /// The size cube number `slot` is drawn at, where 1 is normal.
+    public float SizeOf(int slot)
+    {
+        double own = slot switch { 0 => Cube1Size, 1 => Cube2Size, 2 => Cube3Size, 3 => Cube4Size, 4 => Cube5Size, _ => Cube6Size };
+        return (float)Math.Clamp(CubeSize * own / 10000, 0.15, 2.5);
+    }
+
+    /// Cubes that bounce are solid, so a crowd gets more room to move in and shrinks if the screen still cannot hold it.
+    public (float Scale, float Range) Fit(float aspect)
+    {
+        float range = (float)CubeRange / 100, load = 0;
+        int count = (int)CubeCount;
+        if (CubeMove != CubeMove.Bounce || count < 2) return (1, range);
+        for (int i = 0; i < count; i++) load += MathF.Pow(SizeOf(i), 3);
+        load = MathF.Cbrt(load / (8 * Math.Clamp(aspect, 0.4f, 2)));
+        return (1 / Math.Max(1, load), Math.Max(range, Math.Min(1, load)));
+    }
+
     public static readonly Slider[] RainSliders =
     {
         new("RainAngle", "Exact direction", "°", 0, 359, 1, 0, 359, s => s.RainAngle, (s, v) => s.RainAngle = v),
@@ -78,7 +103,13 @@ sealed class Settings
     public static readonly Slider[] CubeSliders =
     {
         new("CubeCount", "Number of cubes", "", 0, Scene.MaxCubes, 1, 1, 6, s => s.CubeCount, (s, v) => s.CubeCount = v),
-        new("CubeSize", "Size", "%", 30, 200, 5, 50, 140, s => s.CubeSize, (s, v) => s.CubeSize = v),
+        new("CubeSize", "Size of all cubes", "%", 30, 200, 5, 50, 140, s => s.CubeSize, (s, v) => s.CubeSize = v),
+        new("Cube1Size", "Size of cube 1", "%", 30, 200, 5, 40, 180, s => s.Cube1Size, (s, v) => s.Cube1Size = v),
+        new("Cube2Size", "Size of cube 2", "%", 30, 200, 5, 40, 180, s => s.Cube2Size, (s, v) => s.Cube2Size = v),
+        new("Cube3Size", "Size of cube 3", "%", 30, 200, 5, 40, 180, s => s.Cube3Size, (s, v) => s.Cube3Size = v),
+        new("Cube4Size", "Size of cube 4", "%", 30, 200, 5, 40, 180, s => s.Cube4Size, (s, v) => s.Cube4Size = v),
+        new("Cube5Size", "Size of cube 5", "%", 30, 200, 5, 40, 180, s => s.Cube5Size, (s, v) => s.Cube5Size = v),
+        new("Cube6Size", "Size of cube 6", "%", 30, 200, 5, 40, 180, s => s.Cube6Size, (s, v) => s.Cube6Size = v),
         new("CubeSpin", "Spin speed", "%", 0, 800, 10, 30, 400, s => s.CubeSpin, (s, v) => s.CubeSpin = v),
         new("CubeSpeed", "Movement speed", "%", 0, 800, 10, 30, 400, s => s.CubeSpeed, (s, v) => s.CubeSpeed = v),
         new("CubeRange", "How far they travel", "%", 0, 100, 5, 30, 100, s => s.CubeRange, (s, v) => s.CubeRange = v),

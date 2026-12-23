@@ -374,6 +374,12 @@ sealed class SettingsWindow : Form
         p.Controls.Add(bar, 1, p.RowCount - 1);
         p.Controls.Add(value, 2, p.RowCount - 1);
         if (dice) Dice(p, x.Label, x.Id);
+        if (x.Id is ['C', 'u', 'b', 'e', var digit and >= '1' and <= '6', ..])
+        {
+            // only for cubes that are there
+            var row = Enumerable.Range(0, p.ColumnCount).Select(c => p.GetControlFromPosition(c, p.RowCount - 1)).OfType<Control>().ToArray();
+            refresh.Add(() => { foreach (var c in row) c.Visible = digit - '0' <= Now.CubeCount; });
+        }
     }
 
     void Check(TableLayoutPanel p, string text, string id, Func<Settings, bool> get, Action<Settings, bool> set, bool everywhere = false)

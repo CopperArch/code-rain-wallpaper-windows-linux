@@ -2,7 +2,7 @@
 
 A little side programme, made just for fun.
 
-Real source code falls down your desktop in colour, gathers into spinning 3D cubes, then
+Real source code falls down your desktop in colour: this project's own, and its workings written in C++. It gathers into spinning 3D cubes, then
 blows apart and drifts away. You can change nearly everything about it.
 
 ![Code Rain running](images/live.webp)
@@ -22,7 +22,7 @@ blows apart and drifts away. You can change nearly everything about it.
 ## What you can change
 
 - **Rain:** direction (up, down, left, right or any angle), speed, amount, trail length, letter size and brightness.
-- **Cubes:** how many, how big, how fast they spin, and how they move: bounce, circle, figure of eight, wander and more.
+- **Cubes:** how many, the size of each one, how fast they spin, and how they move: bounce near and far and off each other like solid blocks, circle, figure of eight, wander and more.
 - **Explosions:** how long until a cube explodes, how powerful it is, how long the pieces float, or no explosions at all.
 - **Whole screen:** drift, circle, side to side, up and down, spin, rock or zoom, at any speed.
 - **Colours:** eight ready-made sets, or pick every colour yourself. Colours can also change over time.

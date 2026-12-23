@@ -14,30 +14,32 @@ const SCHEMES = {
   "Neon": [[0xff2ec4, 0x2ef2ff, 0xb45cff, 0xff5ce1, 0x5c8cff, 0x5cfff0, 0x7a4dc9]],
   "Gold": [[0xffd23d, 0xffe68c, 0xfff3c4, 0xe8a82e, 0xffc44d, 0xf2cf7a, 0x9c7a32]],
 };
-const s = { scheme: "Original mix", angle: 0, speed: 100, amount: 100, cubes: 3, cubeMove: "Still", cubeSpeed: 100, explode: 24, power: 100, view: "Drift", viewSpeed: 100, glow: 100 };
+const s = { scheme: "Original mix", angle: 0, speed: 100, amount: 100, cubes: 3, size1: 100, size2: 100, size3: 100, size4: 100, size5: 100, size6: 100, cubeMove: "Still", cubeSpeed: 100, explode: 24, power: 100, view: "Drift", viewSpeed: 100, glow: 100 };
 const FIELDS = [
   ["scheme", "Colours", Object.keys(SCHEMES).map((n) => [n, n])],
   ["angle", "Rain direction", [["Down", 0], ["Up", 180], ["Left", 270], ["Right", 90], ["Diagonal", 45]]],
   ["speed", "Rain speed", 0, 500], ["amount", "Rain amount", 5, 250],
   ["cubes", "Number of cubes", 0, 6],
+  ...[1, 2, 3, 4, 5, 6].map((n) => [`size${n}`, `Size of cube ${n}`, 30, 200]),
   ["cubeMove", "Cube movement", [["Stay in place", "Still"], ["Bounce around", "Bounce"], ["Circle", "Circle"], ["Figure of eight", "Eight"]]],
   ["cubeSpeed", "Cube speed", 0, 800], ["explode", "Seconds until they explode", 6, 60], ["power", "Explosion power", 10, 500],
   ["view", "Whole screen", [["Keep still", "Still"], ["Gentle drift", "Drift"], ["Move in a circle", "Circle"], ["Rock like a boat", "Sway"], ["Spin", "Spin"]]],
   ["viewSpeed", "Screen speed", 0, 800], ["glow", "Glow", 0, 400],
 ];
 // the part of each range that looks good, which random picks from
-const GOOD = { speed: [30, 350], amount: [40, 200], cubes: [1, 6], cubeSpeed: [30, 400], explode: [8, 60], power: [50, 400], viewSpeed: [20, 250], glow: [50, 250] };
+const GOOD = { speed: [30, 350], amount: [40, 200], cubes: [1, 6], ...Object.fromEntries([1, 2, 3, 4, 5, 6].map((n) => [`size${n}`, [40, 180]])), cubeSpeed: [30, 400], explode: [8, 60], power: [50, 400], viewSpeed: [20, 250], glow: [50, 250] };
 const EVERY = 15, randomised = new Set();
 const FLOAT_TIME = 25, BUILD = 5;
 const rand = (a = 0, b = 1) => a + Math.random() * (b - a), pick = (list) => list[Math.floor(Math.random() * list.length)];
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const linear = (c) => [c >> 16 & 255, c >> 8 & 255, c & 255].map((v) => (v / 255) ** 2.2);
 const clamp = (v, r) => Math.max(-r, Math.min(r, v));
 
 // ---- code to show ----
 const WORDS = new Set(("async await break case catch chan class const continue def defer else enum except export for from func function go if impl import in int is let match " +
   "mut new nil none not null or return select self set struct switch this throw true try type uint uniform use var vec2 vec3 vec4 void while with float and as by create fn group having index insert into " +
-  "join left limit on order over recursive union update values where").split(" "));
+  "join left limit on order over recursive union update values where auto template typename constexpr inline explicit operator").split(" "));
 
 function readCode(text, comment) {
   const packed = [], token = [];
@@ -59,9 +61,9 @@ function readCode(text, comment) {
   return { packed, token };
 }
 
-let sources;
-function take(count) {
-  const src = pick(sources), start = Math.floor(rand(0, src.packed.length)), theme = Math.floor(rand(0, 5)) << 16;
+let sources, cpp, own;
+function take(count, rain) {
+  const src = pick(!rain ? sources : pick([cpp, own])), start = Math.floor(rand(0, src.packed.length)), theme = Math.floor(rand(0, 5)) << 16;
   return Array.from({ length: count }, (_, i) => {
     const at = (start + i) % src.packed.length;
     return [src.packed[at] | theme, src.token[at]];
@@ -149,11 +151,11 @@ class Cube {
   constructor(age) { this.table = table(); this.age = age; this.travel = 0; this.reset(); }
 
   reset() {
-    this.offset = [rand(-0.7, 0.7), rand(-1.3, 1.3)]; this.z = rand(15, 18.5);
-    const a = [rand(-0.6, 0.6), pick([-1, 1]), rand(-0.35, 0.35)], len = Math.hypot(...a), way = rand(0.5, 1);
+    this.home = [rand(-0.7, 0.7), rand(-1.3, 1.3), rand(15, 18.5)]; // a little out of line, so a row of cubes looks natural
+    const a = [rand(-0.6, 0.6), pick([-1, 1]), rand(-0.35, 0.35)], len = Math.hypot(...a), way = [0.5, 0.4, 0.4].map((v) => rand(v, v + 0.4) * pick([-1, 1]));
     this.axis = a.map((v) => v / len); this.omega = rand(0.2, 0.32); this.angle = 0;
-    this.exploded = this.placed = false; this.pos = [0, 0]; this.vel = [0, 0]; this.roam = [0, 0];
-    this.heading = [Math.cos(way) * pick([-1, 1]), Math.sin(way) * pick([-1, 1])];
+    this.exploded = this.placed = false; this.pos = [...this.home]; this.vel = [0, 0, 0];
+    this.heading = way.map((v) => v / Math.hypot(...way));
     const data = [];
     for (let face = 0; face < 6; face++) {
       const R = FACE_R[face], U = FACE_U[face], N = cross(U, R), cells = take(ROWS * COLS);
@@ -172,6 +174,7 @@ class Cube {
 
   step(dt, slot, burst) {
     this.age += dt;
+    this.size = s[`size${slot + 1}`] / 100 * fit();
     if (this.age < 0) return;
     if (this.exploded) {
       this.pos = this.pos.map((p, i) => p + this.vel[i] * dt);
@@ -180,41 +183,102 @@ class Cube {
       return;
     }
     this.angle += this.omega * dt;
-    const speed = s.cubeSpeed / 100, home = [((slot + 0.5) / s.cubes * 2 - 1) * 3.5 * aspect + this.offset[0], this.offset[1]];
-    const reach = [this.z / FOV * aspect, this.z / FOV].map((v) => Math.max(0, v - 2.7) * 0.9);
+    const speed = s.cubeSpeed / 100, rest = [((slot + 0.5) / s.cubes * 2 - 1) * 3.5 * aspect + this.home[0], this.home[1], this.home[2]];
     this.travel += dt * speed * 0.25;
-    const a = this.travel + slot * TAU / s.cubes;
-    let target = home;
     if (s.cubeMove === "Bounce") {
-      target = this.roam = this.roam.map((r, i) => {
-        r += this.heading[i] * speed * 1.2 * dt;
-        if (Math.abs(r) > reach[i]) this.heading[i] = -Math.sign(r) * Math.abs(this.heading[i]);
-        return clamp(r, reach[i]);
-      });
-    } else if (s.cubeMove === "Circle") target = [Math.cos(a) * reach[0], Math.sin(a) * reach[1]];
-    else if (s.cubeMove === "Eight") target = [Math.sin(a) * reach[0], Math.sin(2 * a) * reach[1]];
-    if (!this.placed) { this.pos = this.roam = [...(s.cubeMove === "Bounce" ? home : target)]; this.placed = true; }
-    const k = 1 - Math.exp(-dt * 4), move = target.map((t, i) => (t - this.pos[i]) * k);
-    this.pos = this.pos.map((p, i) => p + move[i]);
-    if (s.cubeMove !== "Bounce") this.roam = [...this.pos];
-    if (dt > 0) this.vel = move.map((m) => m / dt);
+      if (!this.placed) { this.pos = rest; this.placed = true; }
+      this.bounce(dt, speed);
+    } else {
+      const a = this.travel + slot * TAU / s.cubes, reach = this.room(this.home[2]);
+      const target = s.cubeMove === "Circle" ? [Math.cos(a) * reach[0], Math.sin(a) * reach[1], rest[2]] : s.cubeMove === "Eight" ? [Math.sin(a) * reach[0], Math.sin(2 * a) * reach[1], rest[2]] : rest;
+      if (!this.placed) { this.pos = [...target]; this.placed = true; }
+      const k = 1 - Math.exp(-dt * 4), move = target.map((t, i) => (t - this.pos[i]) * k);
+      this.pos = this.pos.map((p, i) => p + move[i]);
+      if (dt > 0) this.vel = move.map((m) => m / dt);
+    }
     if (this.age >= s.explode || (burst && this.age >= BUILD)) { this.exploded = true; this.blast = this.age; }
+  }
+
+  /// How far a cube may go to the sides at a given distance.
+  room(z) { return [z / FOV * aspect, z / FOV].map((v) => Math.max(0, v - 2.7 * this.size) * 0.9); }
+
+  /// Straight on, in all three directions, until a wall or another cube is in the way.
+  bounce(dt, speed) {
+    // a knock can take nearly all of a cube's speed, so it picks up again
+    const pace = Math.hypot(...this.heading), gain = 1 + (1 / pace - 1) * (1 - Math.exp(-dt));
+    this.heading = pace < 0.01 ? [0, 0, 1] : this.heading.map((v) => v * gain);
+    this.vel = this.heading.map((v) => v * speed * 1.2);
+    this.pos = this.pos.map((p, i) => p + this.vel[i] * dt);
+    const near = Math.max(11.6, 7 + 3.7 * this.size), far = Math.max(near, 25), [x, y] = this.room(Math.max(near, Math.min(far, this.pos[2])));
+    [[-x, x], [-y, y], [near, far]].forEach(([low, high], i) => {
+      const p = this.pos[i];
+      if (p >= low && p <= high) return;
+      this.heading[i] = Math.abs(this.heading[i]) * (p < low ? 1 : -1);
+      this.pos[i] += clamp(Math.max(low, Math.min(high, p)) - p, 12 * dt); // glides back in from far outside
+    });
+  }
+
+  /// The directions its three pairs of faces point in, turned as the shader turns them.
+  sides() {
+    const k = this.axis, c = Math.cos(this.angle), n = Math.sin(this.angle);
+    return [[1, 0, 0], [0, 1, 0], [0, 0, 1]].map((v) => { const w = cross(k, v), d = dot(k, v) * (1 - c); return v.map((x, i) => x * c + w[i] * n + k[i] * d); });
   }
 
   wave() {
     const t = this.age - this.blast;
-    return this.exploded ? [this.pos[0] / this.z * 14, this.pos[1] / this.z * 14, t * 3.5, Math.exp(-t * 0.6) * Math.min(2, s.power / 100)] : [0, 0, 0, 0];
+    return this.exploded ? [this.pos[0] / this.pos[2] * 14, this.pos[1] / this.pos[2] * 14, t * 3.5, Math.exp(-t * 0.6) * Math.min(2, s.power / 100)] : [0, 0, 0, 0];
   }
 
   draw(use) {
     if (this.age < 0) return;
     const blast = this.exploded ? this.blast : s.explode;
     bind(0, this.table.id);
-    use({ center: [...this.pos, this.z], axis: this.axis, age: this.age, omega: this.omega, explodeAt: blast, lifeEnd: blast + FLOAT_TIME, angle: this.angle, size: 1, power: s.power / 100, build: BUILD, fade: 7, flash: 1 });
+    use({ center: this.pos, axis: this.axis, age: this.age, omega: this.omega, explodeAt: blast, lifeEnd: blast + FLOAT_TIME, angle: this.angle, size: this.size, power: s.power / 100, build: BUILD, fade: 7, flash: 1 });
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, 1);
     use({ flash: 0 });
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.count);
   }
+}
+
+/// Cubes that bounce are solid, so a crowd shrinks if the screen cannot hold it.
+function fit() {
+  if (s.cubeMove !== "Bounce" || s.cubes < 2) return 1;
+  let load = 0;
+  for (let n = 1; n <= s.cubes; n++) load += (s[`size${n}`] / 100) ** 3;
+  return 1 / Math.max(1, Math.cbrt(load / (8 * Math.max(0.4, Math.min(2, aspect)))));
+}
+
+/// Whether two turned cubes touch: the direction from a to b and how far they are inside each other.
+function touch(between, a, b, halfA, halfB) {
+  if (dot(between, between) > 3 * (halfA + halfB) ** 2) return null; // corners cannot reach
+  let best = null;
+  // two boxes are apart exactly when one of these 15 directions shows a gap
+  for (const way of [...a, ...b, ...a.flatMap((p) => b.map((q) => cross(p, q)))]) {
+    const length = Math.hypot(...way);
+    if (length < 0.01) continue; // parallel edges say nothing new
+    const w = way.map((v) => v / length), along = dot(between, w), sum = (list) => list.reduce((t, v) => t + Math.abs(dot(w, v)), 0);
+    const depth = sum(a) * halfA + sum(b) * halfB - Math.abs(along);
+    if (depth <= 0) return null;
+    if (!best || depth < best.depth) best = { depth, way: along < 0 ? w.map((v) => -v) : w };
+  }
+  return best;
+}
+
+/// Cubes that bounce are solid: they knock each other away.
+function collide(cubes, dt) {
+  if (s.cubeMove !== "Bounce") return;
+  const solid = cubes.filter((c) => c.age >= 0 && !c.exploded), most = 2 * (s.cubeSpeed / 100 * 1.2 + 2) * dt;
+  solid.forEach((a, i) => solid.slice(i + 1).forEach((b) => {
+    const hit = touch(b.pos.map((v, k) => v - a.pos[k]), a.sides(), b.sides(), HALF * a.size, HALF * b.size);
+    if (!hit) return;
+    // the bigger one is heavier, so it gives way less
+    const shareA = b.size ** 3 / (a.size ** 3 + b.size ** 3), closing = Math.max(0, dot(a.heading.map((v, k) => v - b.heading[k]), hit.way));
+    const apart = Math.min(hit.depth, most); // cubes that appear inside each other slide apart instead of jumping
+    for (const [cube, share] of [[a, -shareA], [b, 1 - shareA]]) {
+      cube.heading = cube.heading.map((v, k) => v + 2 * closing * share * hit.way[k]);
+      cube.pos = cube.pos.map((v, k) => v + apart * share * hit.way[k]);
+    }
+  }));
 }
 
 const CELL = 0.36, MAX_LEN = 44;
@@ -256,14 +320,18 @@ function view(p) {
 async function start() {
   if (!gl || !gl.getExtension("EXT_color_buffer_float")) throw new Error("This demo needs WebGL 2, which this browser or graphics card does not offer.");
   const get = async (path) => { const r = await fetch(path); if (!r.ok) throw new Error(`Could not load ${path}`); return r.text(); };
-  const files = ["scene.glsl", "rain.js", "code/events.js", "code/graph.py", "code/lexer.rs", "code/pool.go", "code/report.sql"];
+  const files = ["scene.glsl", "rain.js", "code/events.js", "code/graph.py", "code/lexer.rs", "code/pool.go", "code/report.sql",
+    ...["solid", "rain", "chance", "colour", "reader", "updater"].map((name) => `code/${name}.cpp`)];
   const texts = await Promise.all(files.map(get));
   sources = texts.map((t, i) => readCode(t, files[i].endsWith(".py") ? "#" : files[i].endsWith(".sql") ? "--" : "//"));
+  // the rain is this project: its workings written in C++, and the source of this very page
+  cpp = sources.filter((_, i) => files[i].endsWith(".cpp"));
+  own = sources.slice(0, 2);
   const part = Object.fromEntries([...texts[0].matchAll(/^\/\/# (\w+)\r?\n([\s\S]*?)(?=^\/\/# |(?![\s\S]))/gm)].map((m) => [m[1], m[2]]));
   const rain = program(part.common + part.glyph + part.rain, part.ink), cube = program(part.common + part.glyph + part.cube, part.ink);
   const [down, blur, final] = ["down", "blur", "final"].map((n) => program(part.full, part[n]));
   const atlas = drawAtlas(), letters = table(), columns = table();
-  const text = Array.from({ length: 160 }, () => take(180)).flat().map((c) => c[0]).filter((c) => (c & 255) !== 32);
+  const text = Array.from({ length: 160 }, () => take(180, true)).flat().map((c) => c[0]).filter((c) => (c & 255) !== 32);
   textLen = text.length;
   letters.fill(text.flatMap((c) => [c, c, c, c]));
   gl.bindVertexArray(gl.createVertexArray());
@@ -301,6 +369,7 @@ async function start() {
     while (cubes.length > s.cubes) gl.deleteTexture(cubes.pop().table.id);
     while (cubes.length < s.cubes) cubes.push(new Cube(0));
     cubes.forEach((c, i) => c.step(dt, i, bursts !== seen));
+    collide(cubes, dt);
     seen = bursts;
     columns.fill(drops);
 
@@ -339,7 +408,9 @@ function buildForm(explode) {
     const low = FIELDS.find((f) => f[0] === key)[2];
     s[key] = Array.isArray(low) ? pick(low)[1] : Math.round(rand(...GOOD[key]));
     inputs.get(key).value = s[key];
+    showSizes();
   };
+  const showSizes = () => { for (let n = 1; n <= 6; n++) inputs.get(`size${n}`).closest(".row").hidden = n > s.cubes; };
   const leave = (key, on) => {
     if (on) { randomised.add(key); roll(key); } else randomised.delete(key);
     dice.get(key).setAttribute("aria-pressed", on);
@@ -352,7 +423,7 @@ function buildForm(explode) {
     if (Array.isArray(low)) for (const [name, value] of low) input.add(new Option(name, value));
     else Object.assign(input, { type: "range", min: low, max: high });
     input.value = s[key];
-    input.oninput = () => { leave(key, false); s[key] = typeof s[key] === "number" ? Number(input.value) : input.value; };
+    input.oninput = () => { leave(key, false); s[key] = typeof s[key] === "number" ? Number(input.value) : input.value; showSizes(); };
     const die = button("🎲", () => leave(key, !randomised.has(key)));
     die.title = "Random: keep picking a new value for this";
     die.setAttribute("aria-label", `Random: ${text}`);
@@ -363,6 +434,7 @@ function buildForm(explode) {
     row.append(label, die);
     form.append(row);
   }
+  showSizes();
   setInterval(() => { if (!document.hidden) randomised.forEach(roll); }, EVERY * 1000);
   const all = button("Make everything random", () => {
     const on = randomised.size < FIELDS.length;

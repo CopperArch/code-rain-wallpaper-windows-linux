@@ -86,7 +86,7 @@ sealed class Gpu : IDisposable
         var rng = new Random();
         var text = new List<uint>();
         for (int i = 0; i < 160; i++)
-            text.AddRange(CodeText.Take(rng, 180).Where(c => c.Ch != ' ').Select(c => c.Packed));
+            text.AddRange(CodeText.Take(rng, 180, rain: true).Where(c => c.Ch != ' ').Select(c => c.Packed));
         TextLen = text.Count;
         using var buffer = Structured<uint>(TextLen);
         Ctx.UpdateSubresource(text.ToArray(), buffer);
@@ -152,9 +152,8 @@ sealed class CodeCube : IDisposable
     double age, blastAge, travel;
     bool exploded, placed;
     int count;
-    float angle, omega;
-    Vector2 offset, velocity, roam, heading;
-    Vector3 center, axis;
+    float angle, omega, size = 1, range = 1;
+    Vector3 home, center, velocity, heading, axis; // home: a little out of line, so a row of cubes looks natural
 
     public CodeCube(Gpu gpu, double startAge, Random rng)
     {
@@ -168,13 +167,12 @@ sealed class CodeCube : IDisposable
     void Reset(Random rng)
     {
         float Rand(float a, float b) => a + (b - a) * rng.NextSingle();
-        offset = new Vector2(Rand(-0.7f, 0.7f), Rand(-1.3f, 1.3f));
-        center.Z = Rand(15, 18.5f);
+        home = new Vector3(Rand(-0.7f, 0.7f), Rand(-1.3f, 1.3f), Rand(15, 18.5f));
         axis = Vector3.Normalize(new Vector3(Rand(-0.6f, 0.6f), rng.Next(2) == 0 ? 1 : -1, Rand(-0.35f, 0.35f)));
         omega = Rand(0.2f, 0.32f);
         angle = 0; exploded = false; placed = false; velocity = default;
-        float way = Rand(0.5f, 1.0f);
-        heading = new Vector2(rng.Next(2) == 0 ? MathF.Cos(way) : -MathF.Cos(way), rng.Next(2) == 0 ? MathF.Sin(way) : -MathF.Sin(way));
+        float Either(float v) => rng.Next(2) == 0 ? v : -v;
+        heading = Vector3.Normalize(new Vector3(Either(Rand(0.5f, 0.9f)), Either(Rand(0.4f, 0.8f)), Either(Rand(0.4f, 0.8f))));
 
         var list = new List<Glyph>(6 * Rows * Cols);
         for (int face = 0; face < 6; face++)
@@ -207,11 +205,13 @@ sealed class CodeCube : IDisposable
     public void Step(double dt, Settings s, bool burst, int slot, Random rng, float aspect)
     {
         age += dt;
+        (float scale, range) = s.Fit(aspect);
+        size = s.SizeOf(slot) * scale;
         if (age < 0) return;
         if (exploded)
         {
             // the pieces keep the cube's momentum for a while
-            center += new Vector3(velocity * (float)dt, 0);
+            center += velocity * (float)dt;
             velocity *= MathF.Exp(-(float)dt * 0.5f);
             if (age > blastAge + s.FloatTime) { age = 0; Reset(rng); }
             return;
@@ -221,38 +221,85 @@ sealed class CodeCube : IDisposable
         if ((s.Explode && age >= s.ExplodeAfter) || (burst && age >= Build(s))) { exploded = true; blastAge = age; }
     }
 
+    /// How far a cube may go to the sides at a given distance.
+    Vector2 Room(float z, float aspect) =>
+        Vector2.Max(Vector2.Zero, new Vector2(z / Scene.Fov * aspect, z / Scene.Fov) - new Vector2(2.7f * size)) * range;
+
     void Travel(float dt, Settings s, int slot, float aspect)
     {
-        float speed = (float)s.CubeSpeed / 100, size = (float)s.CubeSize / 100, range = (float)s.CubeRange / 100;
+        float speed = (float)s.CubeSpeed / 100;
         int total = Math.Max(1, (int)s.CubeCount);
-        var home = new Vector2(((slot + 0.5f) / total * 2 - 1) * 3.5f * aspect, 0) + offset;
-        var reach = new Vector2(Math.Max(0, center.Z / Scene.Fov * aspect - 2.7f * size), Math.Max(0, center.Z / Scene.Fov - 2.7f * size)) * range;
+        var rest = home + new Vector3(((slot + 0.5f) / total * 2 - 1) * 3.5f * aspect, 0, 0);
         travel += dt * speed * 0.25;
-        float a = (float)travel + slot * MathF.Tau / total;
-
         if (s.CubeMove == CubeMove.Bounce)
         {
-            roam += heading * speed * 1.2f * dt;
-            if (MathF.Abs(roam.X) > reach.X) { heading.X = MathF.Abs(heading.X) * -MathF.Sign(roam.X); roam.X = Math.Clamp(roam.X, -reach.X, reach.X); }
-            if (MathF.Abs(roam.Y) > reach.Y) { heading.Y = MathF.Abs(heading.Y) * -MathF.Sign(roam.Y); roam.Y = Math.Clamp(roam.Y, -reach.Y, reach.Y); }
+            if (!placed) { center = rest; placed = true; }
+            Bounce(dt, speed, aspect);
+            return;
         }
+        float a = (float)travel + slot * MathF.Tau / total;
+        var reach = Room(home.Z, aspect);
         var target = s.CubeMove switch
         {
-            CubeMove.Bounce => roam,
             CubeMove.Circle => new Vector2(MathF.Cos(a), MathF.Sin(a)) * reach,
             CubeMove.FigureEight => new Vector2(MathF.Sin(a), MathF.Sin(2 * a)) * reach,
-            CubeMove.SideToSide => new Vector2(MathF.Sin(a) * reach.X, home.Y),
-            CubeMove.UpDown => new Vector2(home.X, MathF.Sin(a) * reach.Y),
+            CubeMove.SideToSide => new Vector2(MathF.Sin(a) * reach.X, rest.Y),
+            CubeMove.UpDown => new Vector2(rest.X, MathF.Sin(a) * reach.Y),
             CubeMove.Wander => new Vector2(MathF.Sin(a * 0.9f) * 0.6f + MathF.Sin(a * 1.7f + slot * 2) * 0.4f, MathF.Cos(a * 1.3f) * 0.6f + MathF.Sin(a * 0.7f + slot) * 0.4f) * reach,
-            _ => home,
+            _ => new Vector2(rest.X, rest.Y),
         };
-        var now = new Vector2(center.X, center.Y);
-        if (!placed) { now = s.CubeMove == CubeMove.Bounce ? home : target; placed = true; }
+        var goal = new Vector3(target, home.Z);
+        if (!placed) { center = goal; placed = true; }
         // easing towards the target keeps changes of style smooth
-        var next = Vector2.Lerp(now, target, 1 - MathF.Exp(-dt * 4));
-        if (s.CubeMove != CubeMove.Bounce) roam = next;
-        if (dt > 0) velocity = (next - now) / dt;
-        center.X = next.X; center.Y = next.Y;
+        var next = Vector3.Lerp(center, goal, 1 - MathF.Exp(-dt * 4));
+        if (dt > 0) velocity = (next - center) / dt;
+        center = next;
+    }
+
+    /// Straight on, in all three directions, until a wall or another cube is in the way.
+    void Bounce(float dt, float speed, float aspect)
+    {
+        // a knock can take nearly all of a cube's speed, so it picks up again
+        float pace = heading.Length();
+        heading = pace < 0.01f ? new Vector3(0, 0, 1) : heading * (1 + (1 / pace - 1) * (1 - MathF.Exp(-dt)));
+        velocity = heading * speed * 1.2f;
+        center += velocity * dt;
+
+        float near = Math.Max(17 - 6 * range, 7 + 3.7f * size), far = Math.Max(near, 17 + 9 * range);
+        var side = Room(Math.Clamp(center.Z, near, far), aspect);
+        Keep(ref center.X, ref heading.X, -side.X, side.X, dt);
+        Keep(ref center.Y, ref heading.Y, -side.Y, side.Y, dt);
+        Keep(ref center.Z, ref heading.Z, near, far, dt);
+    }
+
+    static void Keep(ref float place, ref float way, float low, float high, float dt)
+    {
+        if (place >= low && place <= high) return;
+        way = place < low ? MathF.Abs(way) : -MathF.Abs(way);
+        // glides back in if a changed setting has left it far outside
+        float inside = Math.Clamp(place, low, high);
+        place += Math.Clamp(inside - place, -12 * dt, 12 * dt);
+    }
+
+    /// Cubes that bounce are solid: they knock each other away.
+    public static void Collide(List<CodeCube> cubes, float dt, Settings s)
+    {
+        if (s.CubeMove != CubeMove.Bounce) return;
+        float most = ((float)s.CubeSpeed / 100 * 1.2f + 2) * dt;
+        for (int i = 0; i < cubes.Count; i++)
+            for (int j = i + 1; j < cubes.Count; j++)
+            {
+                CodeCube a = cubes[i], b = cubes[j];
+                if (a.age < 0 || b.age < 0 || a.exploded || b.exploded) continue;
+                if (!Solid.Touch(b.center - a.center, Quaternion.CreateFromAxisAngle(a.axis, a.angle), Quaternion.CreateFromAxisAngle(b.axis, b.angle), Half * a.size, Half * b.size, out var normal, out float depth)) continue;
+                // the bigger one is heavier, so it gives way less
+                float weightA = MathF.Pow(a.size, 3), weightB = MathF.Pow(b.size, 3), shareA = weightB / (weightA + weightB), shareB = 1 - shareA;
+                float closing = Vector3.Dot(a.heading - b.heading, normal);
+                if (closing > 0) { a.heading -= normal * (2 * closing * shareA); b.heading += normal * (2 * closing * shareB); }
+                // cubes that appear inside each other slide apart instead of jumping
+                var apart = normal * Math.Min(depth, 2 * most);
+                a.center -= apart * shareA; b.center += apart * shareB;
+            }
     }
 
     /// Expanding ring that brightens the rain: xy = place, z = radius, w = strength.
@@ -271,7 +318,7 @@ sealed class CodeCube : IDisposable
         {
             Center = center, Age = (float)age, Axis = axis, Omega = omega * (float)s.CubeSpin / 100,
             ExplodeAt = (float)blast, LifeEnd = (float)(blast + s.FloatTime), GlyphW = GlyphW, GlyphH = GlyphH,
-            Angle = angle, Size = (float)s.CubeSize / 100, Power = (float)s.ExplodePower / 100, Build = (float)Build(s),
+            Angle = angle, Size = size, Power = (float)s.ExplodePower / 100, Build = (float)Build(s),
             Fade = (float)Math.Min(7, s.FloatTime * 0.4),
         };
         gpu.Ctx.UpdateSubresource(in data, constants);
@@ -486,6 +533,7 @@ sealed class Scene : IDisposable
         bool burst = bursts != Settings.Bursts;
         bursts = Settings.Bursts;
         for (int i = 0; i < cubes.Count; i++) cubes[i].Step(dt, s, burst, i, rng, aspect);
+        CodeCube.Collide(cubes, (float)dt, s);
     }
 
     static Vector3 Linear(int rgb) => new(

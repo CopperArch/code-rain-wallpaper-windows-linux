@@ -27,4 +27,10 @@ jobs:
           done
           git archive --prefix=code-rain/ -o CodeRain-linux.tar.gz HEAD linux src/code
       - name: Publish
-        run: gh release create "$TAG" CodeRain-windows-x64.zip CodeRain-windows-arm64.zip CodeRain-linux.tar.gz --title "Code Rain $TAG" --generate-notes
+        run: |
+          files="CodeRain-windows-x64.zip CodeRain-windows-arm64.zip CodeRain-linux.tar.gz"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" $files --clobber
+          else
+            gh release create "$TAG" $files --title "Code Rain $TAG" --generate-notes
+          fi

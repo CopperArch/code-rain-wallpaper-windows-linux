@@ -7,7 +7,8 @@ enum ViewMove { Still, Drift, Circle, SideToSide, UpDown, FigureEight, Spin, Swa
 enum CubeMove { Still, Bounce, Circle, FigureEight, SideToSide, UpDown, Wander }
 
 /// One adjustable number: drives both the slider in the settings window and the limits applied when loading.
-sealed record Slider(string Label, string Unit, double Min, double Max, double Step, Func<Settings, double> Get, Action<Settings, double> Set);
+/// Low to High is the part that looks good, which random picks from.
+sealed record Slider(string Id, string Label, string Unit, double Min, double Max, double Step, double Low, double High, Func<Settings, double> Get, Action<Settings, double> Set);
 
 /// Everything the user can change. Treated as read-only once it is in use; edits go through Change.
 sealed class Settings
@@ -58,48 +59,59 @@ sealed class Settings
     public int Detail { get; set; } = 100;
     public bool SaveBattery { get; set; } = true;
     public bool PauseCovered { get; set; } = true;
+    public bool AutoUpdate { get; set; } = true;
+
+    // settings that keep picking a new value by themselves
+    public HashSet<string> Randomised { get; set; } = new();
+    public double RandomEvery { get; set; } = 30;
 
     public static readonly Slider[] RainSliders =
     {
-        new("Exact direction", "°", 0, 359, 1, s => s.RainAngle, (s, v) => s.RainAngle = v),
-        new("Keep turning direction", "°/s", -45, 45, 1, s => s.RainTurn, (s, v) => s.RainTurn = v),
-        new("Speed", "%", 0, 500, 5, s => s.RainSpeed, (s, v) => s.RainSpeed = v),
-        new("Amount", "%", 5, 250, 5, s => s.RainAmount, (s, v) => s.RainAmount = v),
-        new("Trail length", "%", 30, 200, 5, s => s.RainLength, (s, v) => s.RainLength = v),
-        new("Letter size", "%", 50, 300, 5, s => s.TextSize, (s, v) => s.TextSize = v),
-        new("Brightness", "%", 10, 300, 5, s => s.RainBright, (s, v) => s.RainBright = v),
+        new("RainAngle", "Exact direction", "°", 0, 359, 1, 0, 359, s => s.RainAngle, (s, v) => s.RainAngle = v),
+        new("RainTurn", "Keep turning direction", "°/s", -45, 45, 1, -15, 15, s => s.RainTurn, (s, v) => s.RainTurn = v),
+        new("RainSpeed", "Speed", "%", 0, 500, 5, 30, 350, s => s.RainSpeed, (s, v) => s.RainSpeed = v),
+        new("RainAmount", "Amount", "%", 5, 250, 5, 40, 200, s => s.RainAmount, (s, v) => s.RainAmount = v),
+        new("RainLength", "Trail length", "%", 30, 200, 5, 50, 200, s => s.RainLength, (s, v) => s.RainLength = v),
+        new("TextSize", "Letter size", "%", 50, 300, 5, 60, 180, s => s.TextSize, (s, v) => s.TextSize = v),
+        new("RainBright", "Brightness", "%", 10, 300, 5, 60, 180, s => s.RainBright, (s, v) => s.RainBright = v),
     };
     public static readonly Slider[] CubeSliders =
     {
-        new("Number of cubes", "", 0, Scene.MaxCubes, 1, s => s.CubeCount, (s, v) => s.CubeCount = v),
-        new("Size", "%", 30, 200, 5, s => s.CubeSize, (s, v) => s.CubeSize = v),
-        new("Spin speed", "%", 0, 800, 10, s => s.CubeSpin, (s, v) => s.CubeSpin = v),
-        new("Movement speed", "%", 0, 800, 10, s => s.CubeSpeed, (s, v) => s.CubeSpeed = v),
-        new("How far they travel", "%", 0, 100, 5, s => s.CubeRange, (s, v) => s.CubeRange = v),
-        new("Time to build", " s", 1, 30, 1, s => s.BuildTime, (s, v) => s.BuildTime = v),
+        new("CubeCount", "Number of cubes", "", 0, Scene.MaxCubes, 1, 1, 6, s => s.CubeCount, (s, v) => s.CubeCount = v),
+        new("CubeSize", "Size", "%", 30, 200, 5, 50, 140, s => s.CubeSize, (s, v) => s.CubeSize = v),
+        new("CubeSpin", "Spin speed", "%", 0, 800, 10, 30, 400, s => s.CubeSpin, (s, v) => s.CubeSpin = v),
+        new("CubeSpeed", "Movement speed", "%", 0, 800, 10, 30, 400, s => s.CubeSpeed, (s, v) => s.CubeSpeed = v),
+        new("CubeRange", "How far they travel", "%", 0, 100, 5, 30, 100, s => s.CubeRange, (s, v) => s.CubeRange = v),
+        new("BuildTime", "Time to build", " s", 1, 30, 1, 2, 12, s => s.BuildTime, (s, v) => s.BuildTime = v),
     };
     public static readonly Slider[] BlastSliders =
     {
-        new("Time until it explodes", " s", 3, 300, 1, s => s.ExplodeAfter, (s, v) => s.ExplodeAfter = v),
-        new("Explosion power", "%", 10, 500, 10, s => s.ExplodePower, (s, v) => s.ExplodePower = v),
-        new("Time pieces float", " s", 3, 120, 1, s => s.FloatTime, (s, v) => s.FloatTime = v),
+        new("ExplodeAfter", "Time until it explodes", " s", 3, 300, 1, 8, 60, s => s.ExplodeAfter, (s, v) => s.ExplodeAfter = v),
+        new("ExplodePower", "Explosion power", "%", 10, 500, 10, 50, 400, s => s.ExplodePower, (s, v) => s.ExplodePower = v),
+        new("FloatTime", "Time pieces float", " s", 3, 120, 1, 6, 40, s => s.FloatTime, (s, v) => s.FloatTime = v),
     };
     public static readonly Slider[] ViewSliders =
     {
-        new("Movement speed", "%", 0, 800, 10, s => s.ViewSpeed, (s, v) => s.ViewSpeed = v),
-        new("Movement size", "%", 0, 100, 1, s => s.ViewAmount, (s, v) => s.ViewAmount = v),
+        new("ViewSpeed", "Movement speed", "%", 0, 800, 10, 20, 250, s => s.ViewSpeed, (s, v) => s.ViewSpeed = v),
+        new("ViewAmount", "Movement size", "%", 0, 100, 1, 5, 60, s => s.ViewAmount, (s, v) => s.ViewAmount = v),
     };
     public static readonly Slider[] ColourSliders =
     {
-        new("Colour changing speed", "°/s", 0, 180, 1, s => s.ColourCycle, (s, v) => s.ColourCycle = v),
-        new("Brightness", "%", 10, 300, 5, s => s.Brightness, (s, v) => s.Brightness = v),
-        new("Glow", "%", 0, 400, 5, s => s.Glow, (s, v) => s.Glow = v),
-        new("Dark edges", "%", 0, 200, 5, s => s.Vignette, (s, v) => s.Vignette = v),
+        new("ColourCycle", "Colour changing speed", "°/s", 0, 180, 1, 0, 60, s => s.ColourCycle, (s, v) => s.ColourCycle = v),
+        new("Brightness", "Brightness", "%", 10, 300, 5, 80, 150, s => s.Brightness, (s, v) => s.Brightness = v),
+        new("Glow", "Glow", "%", 0, 400, 5, 50, 250, s => s.Glow, (s, v) => s.Glow = v),
+        new("Vignette", "Dark edges", "%", 0, 200, 5, 0, 200, s => s.Vignette, (s, v) => s.Vignette = v),
     };
     public static readonly Slider[] GeneralSliders =
     {
-        new("Speed of everything", "%", 10, 400, 5, s => s.Speed, (s, v) => s.Speed = v),
+        new("Speed", "Speed of everything", "%", 10, 400, 5, 50, 200, s => s.Speed, (s, v) => s.Speed = v),
     };
+
+    public static readonly Slider[] RandomSliders =
+    {
+        new("RandomEvery", "New values every", " s", 5, 600, 5, 5, 600, s => s.RandomEvery, (s, v) => s.RandomEvery = v),
+    };
+    public static readonly Slider[] LookSliders = new[] { RainSliders, CubeSliders, BlastSliders, ViewSliders, ColourSliders, GeneralSliders }.SelectMany(g => g).ToArray();
 
     public static readonly (string Name, Func<Settings> Make)[] Presets =
     {
@@ -111,15 +123,21 @@ sealed class Settings
         ("Merry-go-round", () => new Settings { ViewMove = ViewMove.Circle, ViewAmount = 50, CubeCount = 4, CubeSize = 70, CubeMove = CubeMove.Circle, ExplodeAfter = 60, Scheme = "Neon" }),
         ("Hyperspace", () => new Settings { RainAngle = 90, RainSpeed = 400, RainLength = 200, RainBothWays = true, ViewMove = ViewMove.Spin, ColourCycle = 20 }),
         ("Party", () => new Settings { ColourCycle = 90, CubeCount = 6, CubeSize = 70, CubeMove = CubeMove.Wander, CubeSpeed = 250, BuildTime = 4, ExplodeAfter = 9, FloatTime = 12, ExplodePower = 200, RainTurn = 10, Glow = 180 }),
+        ("Everything random", () => new Settings { Randomised = Everything() }),
     };
 
     /// What every display uses, plus the displays that have settings of their own.
     sealed record State(Settings All, Dictionary<string, Settings> Displays);
 
+    static readonly object gate = new();
     static volatile State state = new(new Settings(), new());
+    /// What is on screen: the state above with the random values filled in.
+    static volatile Dictionary<string, Settings> shown = new() { [""] = state.All };
+    static readonly Dictionary<string, double> due = new();
     static int bursts;
-    /// Settings for one display; an empty key means the ones shared by all displays.
-    public static Settings For(string display) => state.Displays.GetValueOrDefault(display) ?? state.All;
+    /// Settings in use on one display; an empty key means the ones shared by all displays.
+    public static Settings For(string display) { var now = shown; return now.GetValueOrDefault(display) ?? now[""]; }
+    static Settings Chosen(string display) => state.Displays.GetValueOrDefault(display) ?? state.All;
     public static bool HasOwn(string display) => state.Displays.ContainsKey(display);
     /// Counts presses of "explode now"; scenes react when it moves.
     public static int Bursts => Volatile.Read(ref bursts);
@@ -133,6 +151,7 @@ sealed class Settings
     {
         var copy = (Settings)MemberwiseClone();
         copy.Custom = (int[])Custom.Clone();
+        copy.Randomised = new(Randomised);
         return copy;
     }
 
@@ -140,18 +159,67 @@ sealed class Settings
     public static void Change(string display, Action<Settings> edit)
     {
         Settings Edited(Settings s) { var next = s.Clone(); edit(next); return next; }
-        var now = state;
-        state = display == ""
-            ? new State(Edited(now.All), now.Displays.ToDictionary(d => d.Key, d => Edited(d.Value)))
-            : now with { Displays = new(now.Displays) { [display] = Edited(For(display)) } };
+        lock (gate)
+            Set(display == ""
+                ? new State(Edited(state.All), state.Displays.ToDictionary(d => d.Key, d => Edited(d.Value)))
+                : state with { Displays = new(state.Displays) { [display] = Edited(Chosen(display)) } });
     }
 
-    public static void Replace(string display, Settings next) =>
-        state = display == "" ? new State(next, new()) : state with { Displays = new(state.Displays) { [display] = next } };
+    public static void Replace(string display, Settings next)
+    {
+        lock (gate) Set(display == "" ? new State(next, new()) : state with { Displays = new(state.Displays) { [display] = next } });
+    }
+
+    static void Set(State next, params string[] pickAgain)
+    {
+        var before = shown;
+        var after = new Dictionary<string, Settings>();
+        foreach (var (key, chosen) in next.Displays.Prepend(new("", next.All)))
+        {
+            var look = after[key] = chosen.Randomised.Count == 0 ? chosen : chosen.Clone();
+            var old = before.GetValueOrDefault(key);
+            foreach (var c in Chance.All.Where(c => chosen.Randomised.Contains(c.Id)))
+                if (old == null || !old.Randomised.Contains(c.Id) || pickAgain.Contains(key)) c.Pick(look, Random.Shared);
+                else c.Copy(old, look);
+        }
+        shown = after;
+        state = next;
+    }
+
+    /// Gives the random settings new values when their time is up. Called regularly with a clock in seconds.
+    public static void Tick(double now)
+    {
+        lock (gate)
+        {
+            var late = new List<string>();
+            foreach (var (key, s) in shown)
+            {
+                if (s.Randomised.Count == 0) { due.Remove(key); continue; }
+                double next = now + s.RandomEvery;
+                if (due.TryGetValue(key, out double when) && now >= when) late.Add(key);
+                else next = Math.Min(next, due.GetValueOrDefault(key, next));
+                due[key] = next;
+            }
+            if (late.Count > 0) Set(state, late.ToArray());
+        }
+    }
+
+    /// Every setting that can be random. Own colours only count with their own colour set, so they stay out.
+    public static HashSet<string> Everything() => Chance.All.Select(c => c.Id).Where(id => id != "Custom").ToHashSet();
+
+    /// One throw of the dice for the whole look.
+    public static Settings Surprise()
+    {
+        var s = new Settings();
+        foreach (var c in Chance.All) if (c.Id != "Custom") c.Pick(s, Random.Shared);
+        return s;
+    }
 
     /// Drops a display's own settings so it follows the shared ones again.
-    public static void Forget(string display) =>
-        state = state with { Displays = state.Displays.Where(d => d.Key != display).ToDictionary(d => d.Key, d => d.Value) };
+    public static void Forget(string display)
+    {
+        lock (gate) Set(state with { Displays = state.Displays.Where(d => d.Key != display).ToDictionary(d => d.Key, d => d.Value) });
+    }
 
     /// Missing or damaged files fall back to the defaults, out-of-range numbers are pulled back in.
     public static void Load(string path)
@@ -164,17 +232,19 @@ sealed class Settings
             var displays = (s.Displays ?? new()).Where(d => d.Value != null).ToDictionary(d => d.Key, d => d.Value);
             var all = s.All ?? new Settings();
             foreach (var one in displays.Values.Append(all)) one.Tidy();
-            state = new State(all, displays);
+            lock (gate) Set(new State(all, displays));
         }
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { }
     }
 
     void Tidy()
     {
-        foreach (var x in new[] { RainSliders, CubeSliders, BlastSliders, ViewSliders, ColourSliders, GeneralSliders }.SelectMany(g => g))
+        foreach (var x in LookSliders.Concat(RandomSliders))
             x.Set(this, Math.Clamp(x.Get(this), x.Min, x.Max));
         if (Custom is not { Length: 7 }) Custom = new Settings().Custom;
         if (Scheme != CodeRain.Scheme.Custom && CodeRain.Scheme.All.All(k => k.Name != Scheme)) Scheme = CodeRain.Scheme.Original;
+        Randomised ??= new();
+        Randomised.IntersectWith(Chance.All.Select(c => c.Id));
         if (Fps is not (15 or 30 or 60)) Fps = 30;
         if (Detail is not (50 or 75 or 100)) Detail = 100;
     }

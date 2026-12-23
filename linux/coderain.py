@@ -6,7 +6,7 @@
     coderain --explode    blow up the cubes
     coderain --quit       stop it
 """
-import copy, glob, json, math, os, random, re, shutil, sys
+import colorsys, copy, glob, hashlib, io, json, math, os, random, re, shutil, subprocess, sys, tarfile, tempfile, threading, urllib.request
 
 desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
 if "GDK_BACKEND" not in os.environ:
@@ -46,6 +46,8 @@ OpenGL.ERROR_LOGGING = False
 from OpenGL import GL
 
 HERE = os.path.dirname(os.path.realpath(__file__))
+with open(os.path.join(HERE, "VERSION"), encoding="utf-8") as f:
+    VERSION = f.read().strip()
 CONFIG = os.path.join(GLib.get_user_config_dir(), "coderain", "settings.json")
 AUTOSTART = os.path.join(GLib.get_user_config_dir(), "autostart", "coderain.desktop")
 
@@ -73,7 +75,7 @@ DEFAULTS = dict(
     CubeCount=3, CubeSize=100, CubeSpin=100, CubeMove="Still", CubeSpeed=100, CubeRange=80, BuildTime=10, Explode=True, ExplodeAfter=24, ExplodePower=100, FloatTime=38,
     ViewMove="Drift", ViewSpeed=100, ViewAmount=25,
     Scheme=ORIGINAL, Custom=SCHEMES["Matrix green"][0], LeadColour=0xE0FFED, Background=0x0E131A, ColourCycle=0, Brightness=100, Glow=100, Vignette=100,
-    Speed=100, Fps=30, Detail=100, SaveBattery=True, Paused=False)
+    Speed=100, Fps=30, Detail=100, SaveBattery=True, Paused=False, AutoUpdate=True, Randomised=[], RandomEvery=30)
 CUBE_MOVES = [("Stay in place", "Still"), ("Bounce around the screen", "Bounce"), ("Go round in a circle", "Circle"), ("Figure of eight", "FigureEight"),
               ("Side to side", "SideToSide"), ("Up and down", "UpDown"), ("Wander", "Wander")]
 VIEW_MOVES = [("Keep still", "Still"), ("Gentle drift", "Drift"), ("Move in a circle", "Circle"), ("Side to side", "SideToSide"), ("Up and down", "UpDown"),
@@ -99,8 +101,28 @@ PRESETS = {
     "Hyperspace": dict(RainAngle=90, RainSpeed=400, RainLength=200, RainBothWays=True, ViewMove="Spin", ColourCycle=20),
     "Party": dict(ColourCycle=90, CubeCount=6, CubeSize=70, CubeMove="Wander", CubeSpeed=250, BuildTime=4, ExplodeAfter=9, FloatTime=12, ExplodePower=200, RainTurn=10, Glow=180),
 }
-PC_WIDE = ("Fps", "SaveBattery", "Paused")
-KEPT = (*PC_WIDE, "Detail")  # left alone when a ready-made look is chosen
+RANDOM = [("New values every", "RandomEvery", " s", 5, 600, 5)]
+
+
+def colour(richness, darkest, lightest):
+    r, g, b = colorsys.hsv_to_rgb(random.random(), richness, random.uniform(darkest, lightest))
+    return int(r * 255) << 16 | int(g * 255) << 8 | int(b * 255)
+
+
+# how each setting is left to chance; numbers stay in the part of their range that looks good
+CHANCE = {key: lambda low=low, high=high, step=step: low + random.randint(0, (high - low) // step) * step for key, low, high, step in (
+    ("RainAngle", 0, 359, 1), ("RainTurn", -15, 15, 1), ("RainSpeed", 30, 350, 5), ("RainAmount", 40, 200, 5), ("RainLength", 50, 200, 5), ("TextSize", 60, 180, 5), ("RainBright", 60, 180, 5),
+    ("CubeCount", 1, 6, 1), ("CubeSize", 50, 140, 5), ("CubeSpin", 30, 400, 10), ("CubeSpeed", 30, 400, 10), ("CubeRange", 30, 100, 5), ("BuildTime", 2, 12, 1),
+    ("ExplodeAfter", 8, 60, 1), ("ExplodePower", 50, 400, 10), ("FloatTime", 6, 40, 1), ("ViewSpeed", 20, 250, 10), ("ViewAmount", 5, 60, 1),
+    ("ColourCycle", 0, 60, 1), ("Brightness", 80, 150, 5), ("Glow", 50, 250, 5), ("Vignette", 0, 200, 5), ("Speed", 50, 200, 5))}
+CHANCE.update(
+    Rain=lambda: random.random() < 7 / 8, RainBothWays=lambda: random.random() < 1 / 3, TiltLetters=lambda: random.random() < 1 / 2, Explode=lambda: random.random() < 3 / 4,
+    CubeMove=lambda: random.choice(CUBE_MOVES)[1], ViewMove=lambda: random.choice(VIEW_MOVES)[1], Scheme=lambda: random.choice(list(SCHEMES)),
+    Custom=lambda: [colour(0.45, 1, 1) for _ in KINDS], Background=lambda: colour(0.6, 0, 0.16), LeadColour=lambda: colour(0.25, 1, 1))
+EVERYTHING = [k for k in CHANCE if k != "Custom"]  # own colours only count with their own colour set
+PRESETS["Everything random"] = dict(Randomised=EVERYTHING)
+PC_WIDE = ("Fps", "SaveBattery", "Paused", "AutoUpdate")
+KEPT = (*PC_WIDE, "Detail", "RandomEvery")  # left alone when a ready-made look is chosen
 
 
 def tidy(raw):
@@ -108,13 +130,14 @@ def tidy(raw):
     s = copy.deepcopy(DEFAULTS)
     if isinstance(raw, dict):
         s.update({k: v for k, v in raw.items() if k in DEFAULTS and (type(v) is type(DEFAULTS[k]) or type(v) is float and type(DEFAULTS[k]) is int)})
-    for _, key, _, low, high, _ in RAIN + CUBES + BLAST + VIEW + COLOUR + GENERAL:
+    for _, key, _, low, high, _ in RAIN + CUBES + BLAST + VIEW + COLOUR + GENERAL + RANDOM:
         s[key] = int(min(max(s[key], low), high))
     for key, allowed in (("CubeMove", [v for _, v in CUBE_MOVES]), ("ViewMove", [v for _, v in VIEW_MOVES]), ("Scheme", [*SCHEMES, CUSTOM]), ("Fps", [15, 30, 60]), ("Detail", [50, 75, 100])):
         if s[key] not in allowed:
             s[key] = DEFAULTS[key]
     if len(s["Custom"]) != 7 or not all(type(c) is int for c in s["Custom"]):
         s["Custom"] = DEFAULTS["Custom"]
+    s["Randomised"] = [k for k in s["Randomised"] if k in CHANCE.keys()]
     s["Paused"] = False
     return s
 
@@ -123,7 +146,7 @@ class Store:
     """The shared settings plus those of displays that have their own. Dictionaries are replaced, never altered."""
 
     def __init__(self):
-        self.all, self.displays, self.bursts, self.pending = tidy({}), {}, 0, 0
+        self.all, self.displays, self.bursts, self.pending, self.shown, self.due = tidy({}), {}, 0, 0, {}, {}
         try:
             with open(CONFIG, encoding="utf-8") as f:
                 raw = json.load(f)
@@ -131,29 +154,57 @@ class Store:
             self.displays = {k: tidy(v) for k, v in (raw.get("Displays") or {}).items()}
         except (OSError, ValueError, AttributeError):
             pass
+        self.show()
 
     def of(self, display):
-        return self.displays.get(display, self.all)
+        """The settings on screen: the chosen ones with the random values filled in."""
+        return self.shown.get(display) or self.shown[""]
+
+    def show(self, again=()):
+        before, self.shown = self.shown, {}
+        for key, chosen in (("", self.all), *self.displays.items()):
+            old = before.get(key)
+            kept = old["Randomised"] if old and key not in again else ()
+            rolled = {k: old[k] if k in kept else CHANCE[k]() for k in chosen["Randomised"]}
+            self.shown[key] = {**chosen, **rolled} if rolled else chosen
+
+    def tick(self):
+        """Called every second; gives random settings new values when their time is up."""
+        now, late = GLib.get_monotonic_time() / 1e6, []
+        self.due = {k: min(self.due.get(k, now + s["RandomEvery"]), now + s["RandomEvery"]) for k, s in self.shown.items() if s["Randomised"]}
+        for key, when in self.due.items():
+            if now >= when:
+                late.append(key)
+                self.due[key] = now + self.shown[key]["RandomEvery"]
+        if late:
+            self.show(late)
+        return True
 
     def change(self, display, **new):
         if not display or any(k in PC_WIDE for k in new):
             self.all = {**self.all, **new}
             self.displays = {k: {**v, **new} for k, v in self.displays.items()}
         else:
-            self.displays = {**self.displays, display: {**self.of(display), **new}}
+            self.displays = {**self.displays, display: {**self.chosen(display), **new}}
+        self.show()
         self.save_soon()
 
+    def chosen(self, display):
+        return self.displays.get(display, self.all)
+
     def replace(self, display, look):
-        old = self.of(display)
+        old = self.chosen(display)
         new = {**copy.deepcopy(DEFAULTS), "Custom": old["Custom"], **look, **{k: old[k] for k in KEPT}}
         if display:
             self.displays = {**self.displays, display: new}
         else:
             self.all, self.displays = new, {}
+        self.show()
         self.save_soon()
 
     def forget(self, display):
         self.displays = {k: v for k, v in self.displays.items() if k != display}
+        self.show()
         self.save_soon()
 
     def save_soon(self):
@@ -799,12 +850,23 @@ class SettingsWindow(Gtk.ApplicationWindow):
         swatches = Gtk.Grid(column_spacing=8, row_spacing=6)
         for i, name in enumerate(KINDS):
             self.swatch(swatches, i, name, lambda s, i=i: self.shown(s)[i], lambda v, i=i: self.own_colour(i, v))
-        self.row(p, "Pick your own", swatches)
+        self.row(p, "Pick your own", swatches, ["Custom"])
         others = Gtk.Grid(column_spacing=8, row_spacing=6)
         self.swatch(others, 0, "Background", lambda s: s["Background"], lambda v: self.change(Background=v))
         self.swatch(others, 1, "Falling tip", lambda s: s["LeadColour"], lambda v: self.change(LeadColour=v))
-        self.row(p, "Other colours", others)
+        self.row(p, "Other colours", others, ["Background", "LeadColour"])
         self.sliders(p, COLOUR)
+
+        p = self.page("Random")
+        self.wide(p, Gtk.Label(label="Press the dice beside any setting and it keeps picking new values by itself. Press it again, or change the setting, to choose for yourself.",
+                               wrap=True, max_width_chars=60, xalign=0))
+        self.sliders(p, RANDOM)
+        buttons = Gtk.Box(spacing=8)
+        for text, action in (("Make everything random", lambda: self.change(Randomised=EVERYTHING)), ("Turn all random off", lambda: self.change(Randomised=[])), ("Surprise me once", self.surprise)):
+            b = Gtk.Button(label=text)
+            b.connect("clicked", lambda _, a=action: a())
+            buttons.pack_start(b, False, False, 0)
+        self.wide(p, buttons)
 
         p = self.page("General")
         self.sliders(p, GENERAL)
@@ -815,9 +877,16 @@ class SettingsWindow(Gtk.ApplicationWindow):
         start = Gtk.CheckButton(label="Start when I log in", active=os.path.exists(AUTOSTART))
         start.connect("toggled", lambda b: app.autostart(b.get_active()))
         self.wide(p, start)
+        self.check(p, "Install new versions from GitHub by itself", "AutoUpdate")
+        look = Gtk.Button(label="Check for a new version now", halign=Gtk.Align.START)
+        look.connect("clicked", lambda *_: app.updater.look())
+        self.wide(p, look)
+        status = Gtk.Label(xalign=0, wrap=True, max_width_chars=60)
+        self.refresh.append(lambda s: status.set_text(f"Version {VERSION}. {app.updater.status}"))
+        self.wide(p, status)
 
         bottom = Gtk.Box(spacing=8, margin=12)
-        for text, action in (("Stop the wallpaper", app.quit), ("Close", self.close), ("Reset everything", lambda: self.look({})), ("Explode the cubes now", app.explode)):
+        for text, action in (("Stop the wallpaper", app.quit), ("Close", self.close), ("Reset everything", lambda: self.look({})), ("Explode the cubes now", app.explode), ("Surprise me", self.surprise)):
             b = Gtk.Button(label=text)
             b.connect("clicked", lambda _, a=action: a())
             (bottom.pack_start if text.startswith("Stop") else bottom.pack_end)(b, False, False, 0)
@@ -825,6 +894,8 @@ class SettingsWindow(Gtk.ApplicationWindow):
         self.add(root)
         self.fill()
         self.show_all()
+        clock = GLib.timeout_add(1000, self.fill)  # random settings move by themselves
+        self.connect("destroy", lambda *_: GLib.source_remove(clock))
 
     def fill(self):
         self.filling = True
@@ -832,15 +903,38 @@ class SettingsWindow(Gtk.ApplicationWindow):
         for f in self.refresh:
             f(s)
         self.filling = False
+        return True
 
     def change(self, **new):
         if not self.filling:
+            # choosing a value by hand takes that setting back from chance
+            new.setdefault("Randomised", [k for k in self.store.chosen(self.display)["Randomised"] if k not in new])
+            if set(new) <= {"Randomised", *PC_WIDE}:
+                del new["Randomised"]
             self.store.change(self.display, **new)
             self.fill()
 
     def look(self, preset):
         self.store.replace(self.display, preset)
         self.fill()
+
+    def surprise(self):
+        self.look({k: CHANCE[k]() for k in EVERYTHING})
+
+    def random(self, keys, on):
+        now = [k for k in self.store.chosen(self.display)["Randomised"] if k not in keys]
+        if on and "Custom" in keys:
+            now = [k for k in now if k != "Scheme"]
+            self.store.change(self.display, Scheme=CUSTOM)
+        self.store.change(self.display, Randomised=now + keys if on else now)
+        self.fill()
+
+    def dice(self, grid, keys):
+        """The button at the end of a row that leaves its setting to chance."""
+        button = Gtk.ToggleButton(label="🎲", tooltip_text="Random: keep picking a new value for this", valign=Gtk.Align.CENTER)
+        button.connect("toggled", lambda b: self.filling or self.random(keys, b.get_active()))
+        self.refresh.append(lambda s: button.set_active(all(k in s["Randomised"] for k in keys)))
+        grid.attach(button, 2, grid.rows, 1, 1)
 
     def pick_display(self, combo):
         self.display = combo.get_active_id() or ""
@@ -863,11 +957,12 @@ class SettingsWindow(Gtk.ApplicationWindow):
         self.stack.add_titled(scroll, name, name)
         return grid
 
-    @staticmethod
-    def row(grid, text, widget):
+    def row(self, grid, text, widget, keys=()):
         widget.set_hexpand(True)
         grid.attach(Gtk.Label(label=text, xalign=0), 0, grid.rows, 1, 1)
         grid.attach(widget, 1, grid.rows, 1, 1)
+        if keys:
+            self.dice(grid, keys)
         grid.rows += 1
 
     @staticmethod
@@ -882,12 +977,14 @@ class SettingsWindow(Gtk.ApplicationWindow):
             bar.connect("format-value", lambda _, v, u=unit: f"{v:.0f}{u}")
             bar.connect("value-changed", lambda b, k=key: self.change(**{k: int(round(b.get_value()))}))
             self.refresh.append(lambda s, b=bar, k=key: b.set_value(s[k]))
-            self.row(grid, text, bar)
+            self.row(grid, text, bar, [key] if key in CHANCE else ())
 
     def check(self, grid, text, key):
         box = Gtk.CheckButton(label=text)
         box.connect("toggled", lambda b: self.change(**{key: b.get_active()}))
         self.refresh.append(lambda s: box.set_active(s[key]))
+        if key in CHANCE:
+            self.dice(grid, [key])
         self.wide(grid, box)
 
     def choice(self, grid, text, key, options):
@@ -895,8 +992,8 @@ class SettingsWindow(Gtk.ApplicationWindow):
         for label, _ in options:
             combo.append_text(label)
         combo.connect("changed", lambda c: self.change(**{key: options[c.get_active()][1]}))
-        self.refresh.append(lambda s: combo.set_active([v for _, v in options].index(s[key])))
-        self.row(grid, text, combo)
+        self.refresh.append(lambda s: combo.get_property("popup-shown") or combo.set_active([v for _, v in options].index(s[key])))
+        self.row(grid, text, combo, [key] if key in CHANCE else ())
 
     def swatch(self, grid, i, name, get, put):
         button = Gtk.ColorButton(title=name)
@@ -914,15 +1011,105 @@ class SettingsWindow(Gtk.ApplicationWindow):
         grid.attach(Gtk.Label(label=name), i % 4, i // 4 * 2 + 1, 1, 1)
 
 
+class Updater:
+    """Looks for a newer release on GitHub at every start and once a day, and swaps the installed files for it."""
+
+    LATEST = "https://api.github.com/repos/CopperArch/code-rain-wallpaper-windows-linux/releases/latest"
+
+    def __init__(self, app):
+        self.app, self.status, self.busy, self.ready = app, "", False, False
+        self.daily()
+
+    def daily(self):
+        if self.app.store.all["AutoUpdate"]:
+            self.look()
+        GLib.timeout_add_seconds(24 * 3600, self.daily)
+        return False
+
+    def look(self):
+        if not os.path.isdir(os.path.join(HERE, "code")):
+            self.status = "This copy runs from its source folder, so it does not update itself."
+        elif not self.busy and not self.ready:
+            self.busy, self.status = True, "Looking for a newer version…"
+            threading.Thread(target=self.work, daemon=True).start()
+
+    def work(self):
+        retry = False
+        try:
+            text = self.update()
+        except OSError as e:  # also covers no network, as at sign-in
+            text, retry = f"Could not update: {e}", True
+        except Exception as e:
+            text = f"Could not update: {e}"
+        GLib.idle_add(self.done, text, retry)
+
+    def done(self, text, retry):
+        self.busy, self.status = False, text
+        print("Update:", text, flush=True)
+        if self.ready:
+            GLib.timeout_add(1000, self.restart)
+        elif retry:
+            GLib.timeout_add_seconds(300, lambda: self.app.store.all["AutoUpdate"] and self.look())
+        return False
+
+    def restart(self):
+        if self.app.window:
+            return True  # not while the settings are in use
+        self.app.quit()
+        return False
+
+    @staticmethod
+    def fetch(url):
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "CodeRain"}), timeout=30) as r:
+            return r.read()
+
+    def update(self):
+        release = json.loads(self.fetch(self.LATEST))
+        tag = release["tag_name"]
+        if version(tag) <= version(VERSION):
+            return "This is the newest version."
+        asset = next((a for a in release["assets"] if a["name"] == "CodeRain-linux.tar.gz"), None)
+        if not asset:
+            return f"{tag} has no download for Linux yet."
+        data = self.fetch(asset["browser_download_url"])
+        if asset["digest"] != "sha256:" + hashlib.sha256(data).hexdigest():
+            return f"The download of {tag} was damaged, so it was not installed."
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(HERE)) as new:
+            os.mkdir(os.path.join(new, "code"))
+            with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+                for item in tar:
+                    # only plain files from the two folders that get installed, and only their names, never their paths
+                    folder, name = os.path.split(item.name.removeprefix("code-rain/"))
+                    if item.isfile() and folder in ("linux", "src/code"):
+                        with open(os.path.join(new, "code" if folder == "src/code" else "", name), "wb") as f:
+                            f.write(tar.extractfile(item).read())
+            script = os.path.join(new, "coderain.py")
+            os.chmod(script, 0o755)
+            if subprocess.run([sys.executable, script, "--version"], timeout=60, capture_output=True).returncode:
+                return f"{tag} needs something this PC does not have. Run the new installer from GitHub to add it."
+            # the program itself goes last, so a half-finished update still runs
+            files = [os.path.relpath(os.path.join(d, f), new) for d, _, fs in os.walk(new) for f in fs]
+            for f in sorted(files, key=lambda f: f == "coderain.py"):
+                os.replace(os.path.join(new, f), os.path.join(HERE, f))
+        self.ready = True
+        return f"Installed {tag}. It starts as soon as the settings are closed."
+
+
+def version(text):
+    return tuple(int(n) for n in text.strip().lstrip("v").split("."))
+
+
 class App(Gtk.Application):
     def __init__(self):
         super().__init__(application_id="io.github.copperarch.CodeRain", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
-        self.walls, self.window, self.rebuilding, self.battery = [], None, 0, False
+        self.walls, self.window, self.rebuilding, self.battery, self.updater = [], None, 0, False, None
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
         Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", True)
         self.store, self.code = Store(), Code()
+        self.updater = Updater(self)
+        GLib.timeout_add_seconds(1, self.store.tick)
         self.hold()
         self.check_battery()
         GLib.timeout_add_seconds(10, self.check_battery)
@@ -995,9 +1182,15 @@ class App(Gtk.Application):
 
 
 if __name__ == "__main__":
+    if "--version" in sys.argv:
+        print(VERSION)
+        sys.exit()
     import signal
     os.nice(10)  # other programs come first
     app = App()
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, app.quit)
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, app.quit)
-    sys.exit(app.run(sys.argv))
+    code = app.run(sys.argv)
+    if app.updater and app.updater.ready:
+        os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)])
+    sys.exit(code)

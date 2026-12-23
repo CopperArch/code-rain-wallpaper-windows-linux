@@ -76,6 +76,7 @@ static class Program
     static readonly string LogFile = Path.Combine(AppContext.BaseDirectory, "coderain.log");
     static bool exit, paused, locked;
     static EventWaitHandle? showSettings;
+    static bool Done => exit || Updater.Ready && !SettingsWindow.IsOpen;
 
     [STAThread]
     static void Main(string[] args)
@@ -88,17 +89,26 @@ static class Program
                 args.Length > 6 ? int.Parse(args[5]) : 75, args.Length > 6 ? int.Parse(args[6]) : 75);
             return;
         }
-        if (args.Length >= 2 && args[0] == "--shot-settings") { ShootSettings(args[1]); return; }
+        if (args.Contains("--self-test")) { using var gpu = new Gpu(); return; }
+        if (args.Length == 3 && args[0] == "--replace") { Updater.Replace(args[1], int.Parse(args[2]), Log); return; }
+        if (args.Length >= 2 && args[0] == "--shot-settings") { if (args.Length > 2) Settings.Load(args[2]); ShootSettings(args[1]); return; }
         Settings.Load(Settings.FilePath);
         using (var me = Process.GetCurrentProcess()) me.PriorityClass = ProcessPriorityClass.BelowNormal;
         if (args.Contains("--window")) { Preview(); return; }
 
+        RunWallpaper(!args.Contains("--no-update"));
+        if (Updater.Ready && !exit) Updater.HandOver(Log);
+    }
+
+    static void RunWallpaper(bool update)
+    {
         // starting it a second time opens the settings of the copy already running
         using var wake = new EventWaitHandle(false, EventResetMode.AutoReset, "CodeRainWallpaperSettings");
         using var mutex = new Mutex(true, "CodeRainWallpaper", out bool first);
         if (!first) { wake.Set(); return; }
         showSettings = wake;
 
+        if (update) _ = Task.Run(() => Updater.Run(Log));
         using var tray = MakeTray();
         SystemEvents.SessionSwitch += (_, e) =>
         {
@@ -106,7 +116,7 @@ static class Program
             if (e.Reason == SessionSwitchReason.SessionUnlock) locked = false;
         };
         // Explorer restarts, unplugged screens and driver resets all end up here: rebuild and carry on.
-        while (!exit)
+        while (!Done)
         {
             try { RunOnce(); }
             catch (Exception e) { Log(e.ToString()); Wait(2000); }
@@ -128,7 +138,7 @@ static class Program
             var clock = Stopwatch.StartNew();
             double last = 0, nextCheck = 0, nextLayout = 1;
             bool onBattery = false;
-            while (!exit)
+            while (!Done)
             {
                 Application.DoEvents();
                 var settings = Settings.For("");
@@ -137,6 +147,7 @@ static class Program
                 if (now >= nextCheck)
                 {
                     nextCheck = now + 0.5;
+                    Settings.Tick(now);
                     if (handles.Any(h => !Desktop.IsWindow(h))) return;
                     var apps = Desktop.AppWindows();
                     foreach (var v in views) v.Covered = Settings.For(v.Display).PauseCovered && apps.Any(a => a.Contains(v.WorkArea));
@@ -168,7 +179,7 @@ static class Program
 
     static void Wait(int ms)
     {
-        for (int i = 0; i < ms / 50 && !exit; i++) { Application.DoEvents(); Thread.Sleep(50); }
+        for (int i = 0; i < ms / 50 && !Done; i++) { Application.DoEvents(); Thread.Sleep(50); }
     }
 
     public static bool StartsWithWindows
@@ -214,7 +225,7 @@ static class Program
         return tray;
     }
 
-    static void Log(string text)
+    public static void Log(string text)
     {
         try
         {
@@ -238,6 +249,7 @@ static class Program
         {
             Application.DoEvents();
             double now = clock.Elapsed.TotalSeconds;
+            Settings.Tick(now);
             view.Render(Math.Min(now - last, 0.1), (uint)(60 / Settings.For("").Fps));
             last = now;
         }

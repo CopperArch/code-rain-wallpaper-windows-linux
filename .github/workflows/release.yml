@@ -21,8 +21,10 @@ jobs:
           dotnet-version: 9.0.x
       - name: Build
         run: |
+          # the updater compares these numbers, so a release must carry its own
+          [ "v$(cat linux/VERSION)" = "$TAG" ] || { echo "linux/VERSION does not match $TAG"; exit 1; }
           for cpu in x64 arm64; do
-            dotnet publish src -c Release -r win-$cpu --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -o out/$cpu
+            dotnet publish src -c Release -r win-$cpu --self-contained -p:Version="${TAG#v}" -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -o out/$cpu
             7z a "CodeRain-windows-$cpu.zip" "./out/$cpu/CodeRain.exe"
           done
           git archive --prefix=code-rain/ -o CodeRain-linux.tar.gz HEAD linux src/code

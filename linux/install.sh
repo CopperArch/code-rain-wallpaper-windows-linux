@@ -52,7 +52,7 @@ fi
 
 mkdir -p "$app/code" "$bin" "$(dirname "$menu")" "$(dirname "$icon")"
 if [ -x "$bin/coderain" ]; then "$bin/coderain" --quit 2>/dev/null || true; fi
-cp "$here/coderain.py" "$here/scene.glsl" "$app/"
+cp "$here/coderain.py" "$here/scene.glsl" "$here/VERSION" "$app/"
 cp "$here"/../src/code/* "$app/code/"
 cp "$here/coderain.svg" "$icon"
 chmod +x "$app/coderain.py"

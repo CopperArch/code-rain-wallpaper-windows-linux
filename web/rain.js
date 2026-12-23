@@ -25,6 +25,9 @@ const FIELDS = [
   ["view", "Whole screen", [["Keep still", "Still"], ["Gentle drift", "Drift"], ["Move in a circle", "Circle"], ["Rock like a boat", "Sway"], ["Spin", "Spin"]]],
   ["viewSpeed", "Screen speed", 0, 800], ["glow", "Glow", 0, 400],
 ];
+// the part of each range that looks good, which random picks from
+const GOOD = { speed: [30, 350], amount: [40, 200], cubes: [1, 6], cubeSpeed: [30, 400], explode: [8, 60], power: [50, 400], viewSpeed: [20, 250], glow: [50, 250] };
+const EVERY = 15, randomised = new Set();
 const FLOAT_TIME = 25, BUILD = 5;
 const rand = (a = 0, b = 1) => a + Math.random() * (b - a), pick = (list) => list[Math.floor(Math.random() * list.length)];
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
@@ -331,23 +334,43 @@ async function start() {
 }
 
 function buildForm(explode) {
-  const form = document.getElementById("form");
+  const form = document.getElementById("form"), dice = new Map(), inputs = new Map();
+  const roll = (key) => {
+    const low = FIELDS.find((f) => f[0] === key)[2];
+    s[key] = Array.isArray(low) ? pick(low)[1] : Math.round(rand(...GOOD[key]));
+    inputs.get(key).value = s[key];
+  };
+  const leave = (key, on) => {
+    if (on) { randomised.add(key); roll(key); } else randomised.delete(key);
+    dice.get(key).setAttribute("aria-pressed", on);
+  };
+  const button = (text, press) => { const b = document.createElement("button"); b.type = "button"; b.textContent = text; b.onclick = press; return b; };
   for (const [key, text, low, high] of FIELDS) {
-    const label = document.createElement("label");
+    const label = document.createElement("label"), row = document.createElement("div");
     label.append(text);
     const input = document.createElement(Array.isArray(low) ? "select" : "input");
     if (Array.isArray(low)) for (const [name, value] of low) input.add(new Option(name, value));
     else Object.assign(input, { type: "range", min: low, max: high });
     input.value = s[key];
-    input.oninput = () => { s[key] = typeof s[key] === "number" ? Number(input.value) : input.value; };
+    input.oninput = () => { leave(key, false); s[key] = typeof s[key] === "number" ? Number(input.value) : input.value; };
+    const die = button("🎲", () => leave(key, !randomised.has(key)));
+    die.title = "Random: keep picking a new value for this";
+    die.setAttribute("aria-label", `Random: ${text}`);
+    dice.set(key, die); inputs.set(key, input);
+    leave(key, false);
+    row.className = "row";
     label.append(input);
-    form.append(label);
+    row.append(label, die);
+    form.append(row);
   }
-  const boom = document.createElement("button");
-  boom.type = "button"; boom.textContent = "Explode the cubes now"; boom.onclick = explode;
+  setInterval(() => { if (!document.hidden) randomised.forEach(roll); }, EVERY * 1000);
+  const all = button("Make everything random", () => {
+    const on = randomised.size < FIELDS.length;
+    FIELDS.forEach(([key]) => leave(key, on));
+  });
   const more = document.createElement("a");
   more.href = "https://github.com/CopperArch/code-rain-wallpaper-windows-linux"; more.textContent = "Get it as a wallpaper for Windows and Linux";
-  form.append(boom, more);
+  form.append(all, button("Explode the cubes now", explode), more);
   document.getElementById("panel").open = innerWidth > 700;
 }
 

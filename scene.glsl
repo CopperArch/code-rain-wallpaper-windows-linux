@@ -16,7 +16,7 @@ flat out int kind;
 vec3 rgb(int c) { return palette[(c >> 16) * 7 + ((c >> 8) & 255)].rgb; }
 vec2 corner() { return vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1)); }
 vec2 glyphUV(int c, vec2 q) { int i = (c & 255) - 32; return (vec2(float(i % 16), float(i / 16)) + vec2(q.x, 1.0 - q.y)) / vec2(16.0, 6.0); }
-vec4 project(vec3 p) { p.xy = turn(p.xy - cam, roll); return vec4(p.xy * scale, p.z * 0.5, p.z); }
+vec4 project(vec3 p) { p.xy = turn(p.xy - cam, roll); return vec4(p.xy * scale, p.z - 0.5, p.z); }
 void hide() { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); uv = vec2(0.0); col = vec3(0.0); kind = 0; }
 //# rain
 uniform sampler2D letters, columns;
@@ -49,16 +49,23 @@ void main() {
     gl_Position = project(p); uv = glyphUV(t, q); col = c * b.y * rainGain; kind = 0;
 }
 //# cube
-uniform sampler2D glyphs;
+uniform sampler2D glyphs, parts; // parts: after the blast, where each one is and how far it has tumbled
 uniform vec3 center, axis;
-uniform float age, omega, explodeAt, lifeEnd, angle, size, power, build, fade;
+uniform float age, explodeAt, lifeEnd, angle, size, power, build, fade, cover;
 uniform vec2 glyphSize;
-uniform int flash;
+uniform int flash; // 0: the code, 1: the flash, 2: the block inside, drawn first and unseen, that hides what is behind
 const vec3 FR[6] = vec3[6](vec3(1,0,0), vec3(-1,0,0), vec3(0,0,1), vec3(0,0,-1), vec3(1,0,0), vec3(1,0,0));
 const vec3 FU[6] = vec3[6](vec3(0,1,0), vec3(0,1,0), vec3(0,1,0), vec3(0,1,0), vec3(0,0,1), vec3(0,0,-1));
 void main() {
     float dt = age - explodeAt;
     vec2 q = corner();
+    if (flash == 2) {
+        int bit = 1 << gl_VertexID;
+        vec3 p = vec3((0x287a & bit) != 0 ? 1.0 : -1.0, (0x02af & bit) != 0 ? 1.0 : -1.0, (0x31e3 & bit) != 0 ? 1.0 : -1.0) * 2.08 * cover;
+        hide();
+        if (cover > 0.0) gl_Position = project(center + spin(p, axis, angle) * size);
+        return;
+    }
     if (flash == 1) {
         float shine = dt < 0.0 ? 0.12 * smoothstep(-1.8, 0.0, dt) : 0.75 * min(power, 2.0) * exp(-dt * 2.0);
         if (shine < 0.002) { hide(); return; }
@@ -69,7 +76,8 @@ void main() {
     }
     int id = gl_InstanceID;
     vec4 g0 = at(glyphs, id * 3), g1 = at(glyphs, id * 3 + 1), rnd = at(glyphs, id * 3 + 2);
-    vec3 pos = g0.xyz, tok = g1.xyz, p, R = FR[int(g1.w)], U = FU[int(g1.w)], c = rgb(int(g0.w));
+    int face = int(g1.w) & 7;
+    vec3 pos = g0.xyz, tok = g1.xyz, p, R = FR[face], U = FU[face], c = rgb(int(g0.w));
     float bright;
     if (dt < 0.0) {
         // assemble: code leaves the rain and settles onto the faces
@@ -89,15 +97,11 @@ void main() {
         U = normalize(mix(vec3(0, 1, 0), U, e) + 1e-4);
         bright = shade * smoothstep(0.0, 0.25, s) * (1.0 + 1.6 * charge * charge) + (1.0 - e) * e * 1.5;
     } else {
-        // weightless: no drag, no gravity, every fragment keeps its own slow tumble
-        vec3 c0 = spin(tok, axis, angle) * 0.91;
-        vec3 dir = normalize(c0 + (rnd.xyz - 0.5) * 2.4);
-        vec3 vel = (dir * (0.22 + 0.5 * rnd.w * rnd.w + 0.12 * rnd.x) + cross(axis, c0) * omega * 0.6) * power;
-        vel.z -= 0.10;
+        // weightless: every fragment drifts and tumbles on its own until it hits a cube
+        vec4 part = at(parts, int(g1.w) >> 3);
         vec3 tumble = normalize(rnd.yzw - 0.5 + 1e-3);
-        float ta = dt * (rnd.y - 0.5) * 0.9;
-        p = c0 + vel * dt + dir * power * (0.5 + 1.1 * rnd.z) * (1.0 - exp(-dt * 1.3));
-        p += spin(spin(pos - tok, axis, angle), tumble, ta);
+        float ta = part.w;
+        p = part.xyz + spin(spin(pos - tok, axis, angle), tumble, ta);
         R = spin(spin(R, axis, angle), tumble, ta); U = spin(spin(U, axis, angle), tumble, ta);
         float facing = abs(dot(cross(U, R), normalize(-(center + p))));
         bright = (0.5 + 0.6 * facing) * (1.0 + 3.5 * exp(-dt * 1.8)) * (1.0 - smoothstep(lifeEnd - fade, lifeEnd, age));

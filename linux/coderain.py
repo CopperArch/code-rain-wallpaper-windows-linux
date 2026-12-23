@@ -372,16 +372,22 @@ class Table:
 class Layer:
     """A picture to draw into and read back."""
 
-    def __init__(self, w, h):
-        self.w, self.h = max(1, w), max(1, h)
+    def __init__(self, w, h, deep=False):
+        self.w, self.h, self.depth = max(1, w), max(1, h), GL.glGenRenderbuffers(1) if deep else None
         self.tex = texture(GL.GL_LINEAR)
         GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_R11F_G11F_B10F, self.w, self.h, 0, GL.GL_RGB, GL.GL_FLOAT, None)
         self.fbo = GL.glGenFramebuffers(1)
         GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self.fbo)
         GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, self.tex, 0)
+        if deep:
+            GL.glBindRenderbuffer(GL.GL_RENDERBUFFER, self.depth)
+            GL.glRenderbufferStorage(GL.GL_RENDERBUFFER, GL.GL_DEPTH_COMPONENT24, self.w, self.h)
+            GL.glFramebufferRenderbuffer(GL.GL_FRAMEBUFFER, GL.GL_DEPTH_ATTACHMENT, GL.GL_RENDERBUFFER, self.depth)
 
     def free(self):
         GL.glDeleteFramebuffers(1, [self.fbo])
+        if self.depth is not None:
+            GL.glDeleteRenderbuffers(1, [self.depth])
         GL.glDeleteTextures([self.tex])
 
 
@@ -394,22 +400,22 @@ class Cube:
     """Assembles, turns, travels, explodes, drifts away, then is reborn with new code."""
 
     def __init__(self, code, age):
-        self.code, self.age, self.table, self.travel, self.size, self.reach = code, age, Table(), 0.0, 1.0, 1.0
+        self.code, self.age, self.table, self.places, self.travel, self.size, self.reach = code, age, Table(), Table(), 0.0, 1.0, 1.0
         self.reset()
 
     def reset(self):
         r = random.uniform
         self.home = r(-0.7, 0.7), r(-1.3, 1.3), r(15, 18.5)  # a little out of line, so a row of cubes looks natural
         axis = np.array((r(-0.6, 0.6), random.choice((-1, 1)), r(-0.35, 0.35)))
-        self.axis = tuple(map(float, axis / np.linalg.norm(axis)))
-        self.omega, self.angle, self.exploded, self.placed, self.blast = r(0.2, 0.32), 0.0, False, False, 0.0
-        self.x, self.y, self.z = self.home
-        self.vx = self.vy = self.vz = 0.0
+        self.spin = [float(v) for v in axis / np.linalg.norm(axis) * 1e-3]  # along the axis, in radians a second
+        self.omega, self.exploded, self.placed, self.blast = r(0.2, 0.32), False, False, 0.0
+        self.free = 99.0  # seconds since another cube last knocked it
+        self.pos, self.vel, self.turn = list(self.home), [0.0, 0.0, 0.0], (0.0, 0.0, 0.0, 1.0)
         way = [r(low, low + 0.4) * random.choice((-1, 1)) for low in (0.5, 0.4, 0.4)]
         self.heading = [v / math.hypot(*way) for v in way]
 
         row, col = np.divmod(np.arange(ROWS * COLS), COLS)
-        parts = []
+        parts, words, number = [], [], 0
         for face in range(6):
             packed, token = self.code.take(ROWS * COLS)
             # each word is one rigid fragment, so it stays readable as it floats away
@@ -419,11 +425,16 @@ class Cube:
 
             def place(c):
                 return normal + FACE_R[face] * ((c + 0.5) * GLYPH[0] - HALF)[:, None] + FACE_U[face] * (HALF - (row + 0.5) * GLYPH[1])[:, None]
-            glyph = np.column_stack((place(col), packed, place(middle[word]), np.full(len(col), face), np.random.rand(len(middle), 4)[word]))
+            rnd, first = np.random.rand(len(middle), 4), np.unique(word, return_index=True)[1]
+            glyph = np.column_stack((place(col), packed, place(middle[word]), face + 8 * (number + word), rnd[word]))
+            words.append(np.column_stack((place(middle[word])[first], rnd)))
+            number += len(middle)
             parts.append(glyph[(packed & 255) != 32])
         data = np.concatenate(parts).astype(np.float32)
         self.count = len(data)
         self.table.fill(data.reshape(-1, 4))
+        self.words = np.concatenate(words)
+        self.places.fill(np.zeros((len(self.words), 4), np.float32))
 
     @staticmethod
     def build(s):
@@ -437,94 +448,183 @@ class Cube:
             return
         if self.exploded:
             # the pieces keep the cube's momentum for a while
-            self.x += self.vx * dt
-            self.y += self.vy * dt
-            self.z += self.vz * dt
-            slow = math.exp(-dt * 0.5)
-            self.vx, self.vy, self.vz = self.vx * slow, self.vy * slow, self.vz * slow
+            self.pos = [p + v * dt for p, v in zip(self.pos, self.vel)]
+            self.vel = [v * math.exp(-dt * 0.5) for v in self.vel]
             if self.age > self.blast + s["FloatTime"]:
                 self.age = 0.0
                 self.reset()
             return
-        self.angle += self.omega * s["CubeSpin"] / 100 * dt
+        self.rotate(dt, self.omega * s["CubeSpin"] / 100)
         self.move(dt, s, slot, aspect)
         if (s["Explode"] and self.age >= s["ExplodeAfter"]) or (burst and self.age >= self.build(s)):
             self.exploded, self.blast = True, self.age
+            self.burst(s["ExplodePower"] / 100)
+
+    def burst(self, power):
+        """Every word gets its own way to fly, on top of what the cube was doing. Measured from the centre, in cube sizes."""
+        rnd = self.words[:, 3:]
+        self.place = self.words[:, :3] @ np.array(self.sides()) * 0.91
+        way = self.place + (rnd[:, :3] - 0.5) * 2.4
+        way /= np.linalg.norm(way, axis=1)[:, None]
+        self.drift = (way * (0.22 + 0.5 * rnd[:, 3] ** 2 + 0.12 * rnd[:, 0])[:, None] + np.cross(self.spin, self.place) * 0.6) * power - (0, 0, 0.1)
+        self.rush = way * (power * (0.65 + 1.43 * rnd[:, 2]))[:, None]
+        self.turned, self.rate = np.zeros(len(way)), (rnd[:, 1] - 0.5) * 0.9
+
+    def scatter(self, cubes, dt, s):
+        """Moves the parts. They bounce off cubes that are still whole, and push them a little."""
+        self.place += (self.drift + self.rush) * dt
+        self.rush *= math.exp(-dt * 1.3)
+        self.turned += self.rate * dt
+        weight = (HALF * self.size) ** 3 / len(self.place)
+        for cube in cubes:
+            half = HALF * cube.size
+            block = half * cube.cover(s)
+            if block <= 0:
+                continue
+            block += 0.12 * self.size
+            sides, arm = np.array(cube.sides()), self.place * self.size + np.subtract(self.pos, cube.pos)
+            inside = arm @ sides.T
+            far = np.abs(inside)
+            most = far.max(1)
+            hit = np.nonzero(most < block)[0]
+            if not len(hit):
+                continue
+            side, arm = far[hit].argmax(1), arm[hit]
+            normal = sides[side] * np.where(inside[hit, side] < 0, -1, 1)[:, None]
+            self.place[hit] += normal * (np.minimum(block - most[hit], 10 * dt) / self.size)[:, None]
+            speed = np.array(self.vel) + (self.drift[hit] + self.rush[hit]) * self.size - cube.vel - np.cross(cube.spin, arm)
+            closing = np.minimum((speed * normal).sum(1), 0)
+            back = np.where(closing < 0, np.maximum(-1.6 * (self.rush[hit] * normal).sum(1), 0), 0)
+            self.rush[hit] += normal * back[:, None]
+            self.drift[hit] += normal * (-1.6 * closing / self.size - back)[:, None]
+            rate = self.rate[hit]
+            self.rate[hit] = np.where(closing < 0, -np.copysign(np.minimum(3, np.abs(rate) - 0.5 * closing), rate), rate)
+            push = normal * (1.6 * weight * closing)[:, None]
+            cube.vel = [float(v) for v in cube.vel + push.sum(0) / half ** 3]
+            cube.spin = [float(v) for v in cube.spin + np.cross(arm, push).sum(0) * 1.5 / half ** 5]
+        self.places.fill(np.column_stack((self.place, self.turned)).astype(np.float32))
+
+    def cover(self, s):
+        """How much of the solid block inside is there: it grows as the code settles and is gone after the blast."""
+        if self.age < 0 or self.exploded:
+            return 0.0
+        charge = min(max((self.age - s["ExplodeAfter"]) / 1.8 + 1, 0.0), 1.0) if s["Explode"] else 0.0
+        return min(max(self.age / self.build(s) * 4 - 3, 0.0), 1.0) * (1 - 0.09 * charge * charge * (3 - 2 * charge))
 
     def room(self, z, aspect):
         """How far a cube may go to the sides at a given distance."""
         return [max(0.0, v - 2.7 * self.size) * self.reach for v in (z / FOV * aspect, z / FOV)]
 
+    def rotate(self, dt, usual):
+        """A hit changes the spin at once; the cube then slowly gets back to its usual rate, about its new axis."""
+        rate = math.hypot(*self.spin)
+        if rate < 1e-5:
+            return
+        now = min(6.0, usual + (rate - usual) * math.exp(-dt * 0.25) if self.placed else usual)
+        self.spin = [v / rate * now for v in self.spin]
+        if now < 1e-5:
+            return
+        h, d, (x, y, z, w) = math.sin(now * dt / 2) / now, math.cos(now * dt / 2), self.turn
+        a, b, c = (v * h for v in self.spin)
+        q = d * x + a * w + b * z - c * y, d * y - a * z + b * w + c * x, d * z + a * y - b * x + c * w, d * w - a * x - b * y - c * z
+        size = math.hypot(*q)
+        self.turn = tuple(v / size for v in q)
+
     def move(self, dt, s, slot, aspect):
         speed, total, how = s["CubeSpeed"] / 100, max(1, s["CubeCount"]), s["CubeMove"]
-        rest = ((slot + 0.5) / total * 2 - 1) * 3.5 * aspect + self.home[0], self.home[1]
+        near = max(17 - 6 * self.reach, 7 + 3.7 * self.size)
+        far = max(near, 17 + 9 * self.reach)
+        rest = ((slot + 0.5) / total * 2 - 1) * 3.5 * aspect + self.home[0], self.home[1], self.home[2]
         self.travel += dt * speed * 0.25
         if how == "Bounce":
             if not self.placed:
-                self.x, self.y, self.z, self.placed = *rest, self.home[2], True
-            self.bounce(dt, speed, aspect)
+                self.pos, self.vel, self.placed = list(rest), [v * speed * 1.2 for v in self.heading], True
+            self.bounce(dt, speed * 1.2, aspect, near, far)
+            self.goal = tuple(self.pos)
             return
-        rx, ry = self.room(self.home[2], aspect)
+        # towards you and away again, each cube in its own time
+        depth = near + (far - near) * (0.5 + 0.5 * math.sin(self.travel * 0.8 + slot * 2.4))
+        rx, ry = self.room(depth, aspect)
         a, sin, cos = self.travel + slot * math.tau / total, math.sin, math.cos
         if how == "Circle":
-            tx, ty = cos(a) * rx, sin(a) * ry
+            target = cos(a) * rx, sin(a) * ry, depth
         elif how == "FigureEight":
-            tx, ty = sin(a) * rx, sin(2 * a) * ry
+            target = sin(a) * rx, sin(2 * a) * ry, depth
         elif how == "SideToSide":
-            tx, ty = sin(a) * rx, rest[1]
+            target = sin(a) * rx, rest[1], depth
         elif how == "UpDown":
-            tx, ty = rest[0], sin(a) * ry
+            target = rest[0], sin(a) * ry, depth
         elif how == "Wander":
-            tx, ty = (sin(a * 0.9) * 0.6 + sin(a * 1.7 + slot * 2) * 0.4) * rx, (cos(a * 1.3) * 0.6 + sin(a * 0.7 + slot) * 0.4) * ry
+            target = (sin(a * 0.9) * 0.6 + sin(a * 1.7 + slot * 2) * 0.4) * rx, (cos(a * 1.3) * 0.6 + sin(a * 0.7 + slot) * 0.4) * ry, depth
         else:
-            tx, ty = rest
+            target = rest
         if not self.placed:
-            self.x, self.y, self.z, self.placed = tx, ty, self.home[2], True
-        # easing towards the target keeps changes of style smooth
-        k = 1 - math.exp(-dt * 4)
-        dx, dy, dz = (tx - self.x) * k, (ty - self.y) * k, (self.home[2] - self.z) * k
-        self.x, self.y, self.z = self.x + dx, self.y + dy, self.z + dz
-        if dt > 0:
-            self.vx, self.vy, self.vz = dx / dt, dy / dt, dz / dt
+            self.pos, self.goal, self.placed = list(target), target, True
+        # drawn along the path as if by a spring; a knocked cube flies wherever the hit sent it before that takes hold again
+        self.free += dt
+        hold = min(1.0, self.free / 5) ** 2
+        along = [min(max((t - g) / dt, -6), 6) if dt > 0 else 0.0 for t, g in zip(target, self.goal)]
+        self.goal = target
+        self.vel = [v + ((t - p) * 1.5 + (w - v) * 2) * hold * dt for v, t, p, w in zip(self.vel, target, self.pos, along)]
+        self.pos = [p + v * dt for p, v in zip(self.pos, self.vel)]
+        self.stay(dt, aspect, near, far)
 
-    def bounce(self, dt, speed, aspect):
+    def bounce(self, dt, usual, aspect, near, far):
         """Straight on, in all three directions, until a wall or another cube is in the way."""
         # a knock can take nearly all of a cube's speed, so it picks up again
-        pace = math.hypot(*self.heading)
-        gain = 1 + (1 / pace - 1) * (1 - math.exp(-dt)) if pace > 0.01 else 0
-        self.heading = [v * gain for v in self.heading] if gain else [0.0, 0.0, 1.0]
-        self.vx, self.vy, self.vz = (v * speed * 1.2 for v in self.heading)
-        near = max(17 - 6 * self.reach, 7 + 3.7 * self.size)
-        far = max(near, 17 + 9 * self.reach)
-        place = [self.x + self.vx * dt, self.y + self.vy * dt, self.z + self.vz * dt]
+        pace = math.hypot(*self.vel)
+        gain = 1 + (usual / pace - 1) * (1 - math.exp(-dt)) if pace >= 0.01 else 0
+        self.vel = [v * gain for v in self.vel] if gain else [0.0, 0.0, usual]
+        self.pos = [p + v * dt for p, v in zip(self.pos, self.vel)]
+        self.stay(dt, aspect, near, far)
+
+    def stay(self, dt, aspect, near, far):
+        place = self.pos
         rx, ry = self.room(min(max(place[2], near), far), aspect)
         for i, (low, high) in enumerate(((-rx, rx), (-ry, ry), (near, far))):
             if not low <= place[i] <= high:
-                self.heading[i] = math.copysign(self.heading[i], 1 if place[i] < low else -1)
+                self.vel[i] = math.copysign(self.vel[i], 1 if place[i] < low else -1)
                 # glides back in if a changed setting has left it far outside
                 place[i] += min(max(min(max(place[i], low), high) - place[i], -12 * dt), 12 * dt)
-        self.x, self.y, self.z = place
 
     def sides(self):
-        """The directions its three pairs of faces point in, turned as the shader turns them."""
-        (x, y, z), c, s = self.axis, math.cos(self.angle), math.sin(self.angle)
-        t = 1 - c
-        return (c + x * x * t, z * s + x * y * t, x * z * t - y * s), (x * y * t - z * s, c + y * y * t, x * s + y * z * t), (y * s + x * z * t, y * z * t - x * s, c + z * z * t)
+        """The directions its three pairs of faces point in."""
+        x, y, z, w = self.turn
+        return ((1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w)), (2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w)),
+                (2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y)))
 
     def wave(self, s):
         """Expanding ring that brightens the rain: place, radius, strength."""
         if not self.exploded:
             return 0, 0, 0, 0
         t = self.age - self.blast
-        return self.x / self.z * 14, self.y / self.z * 14, t * 3.5, math.exp(-t * 0.6) * min(2, s["ExplodePower"] / 100)
+        return self.pos[0] / self.pos[2] * 14, self.pos[1] / self.pos[2] * 14, t * 3.5, math.exp(-t * 0.6) * min(2, s["ExplodePower"] / 100)
+
+    def free_tables(self):
+        self.table.free()
+        self.places.free()
+
+    def shape(self):
+        """Where it is and how it is turned, for the shaders."""
+        x, y, z, w = self.turn
+        sin = math.hypot(x, y, z)
+        return dict(center=tuple(self.pos), axis=(x / sin, y / sin, z / sin) if sin > 1e-5 else (0.0, 1.0, 0.0), angle=2 * math.atan2(sin, w), size=float(self.size))
+
+    def draw_box(self, program, s):
+        """Draws the block that hides what is behind the cube. All cubes do this before anything else is drawn."""
+        cover = self.cover(s)
+        if cover:
+            program.use(**self.shape(), cover=float(cover), flash=2)
+            GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 14)
 
     def draw(self, program, s):
         if self.age < 0:
             return
         blast = self.blast if self.exploded else float(s["ExplodeAfter"]) if s["Explode"] else self.age + 1000
+        bind(1, self.places.id)
         bind(0, self.table.id)
-        program.use(center=(self.x, self.y, self.z), axis=self.axis, age=float(self.age), omega=self.omega * s["CubeSpin"] / 100, explodeAt=float(blast),
-                    lifeEnd=float(blast + s["FloatTime"]), angle=float(self.angle), size=float(self.size), power=s["ExplodePower"] / 100,
+        program.use(**self.shape(), age=float(self.age), explodeAt=float(blast),
+                    lifeEnd=float(blast + s["FloatTime"]), power=s["ExplodePower"] / 100,
                     build=float(self.build(s)), fade=float(min(7, s["FloatTime"] * 0.4)), flash=1)
         GL.glDrawArraysInstanced(GL.GL_TRIANGLE_STRIP, 0, 4, 1)
         program.use(flash=0)
@@ -537,9 +637,9 @@ def size_of(s, slot):
 
 
 def fit(s, aspect):
-    """Cubes that bounce are solid, so a crowd gets more room to move in and shrinks if the screen still cannot hold it."""
+    """Cubes are solid, so a crowd gets more room to move in and shrinks if the screen still cannot hold it."""
     reach, count = s["CubeRange"] / 100, int(s["CubeCount"])
-    if s["CubeMove"] != "Bounce" or count < 2:
+    if count < 2:
         return 1.0, reach
     load = (sum(size_of(s, i) ** 3 for i in range(count)) / (8 * min(max(aspect, 0.4), 2))) ** (1 / 3)
     return 1 / max(1.0, load), max(reach, min(1.0, load))
@@ -565,26 +665,92 @@ def touch(between, a, b, half_a, half_b):
     return best
 
 
-def collide(cubes, dt, s):
-    """Cubes that bounce are solid: they knock each other away."""
-    if s["CubeMove"] != "Bounce":
+def dot(p, q):
+    return p[0] * q[0] + p[1] * q[1] + p[2] * q[2]
+
+
+def cross(p, q):
+    return p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]
+
+
+def edges_inside(cube, sides, other, axes):
+    """The ends of the parts of one cube's edges that are inside the other."""
+    h, limit, ends = HALF * cube.size, HALF * other.size, []
+    for edge in range(12):
+        k, p, q = edge // 4, (edge & 1) * 2 - 1, (edge & 2) - 1
+        one = [c + h * (p * u + q * v - w) for c, u, v, w in zip(cube.pos, sides[(k + 1) % 3], sides[(k + 2) % 3], sides[k])]
+        way, off = [2 * h * v for v in sides[k]], [v - o for v, o in zip(one, other.pos)]
+        low, high = 0.0, 1.0
+        for axis in axes:
+            start, run = dot(off, axis), dot(way, axis)
+            if abs(run) < 1e-6:
+                if abs(start) > limit:
+                    high = -1.0
+                continue
+            u, v = (-limit - start) / run, (limit - start) / run
+            low, high = max(low, min(u, v)), min(high, max(u, v))
+        if low <= high:
+            ends += [[v + w * t for v, w in zip(one, way)] for t in (low, high)]
+    return ends
+
+
+def hit(a, b, most):
+    """Knocks two touching cubes apart. Where they touch decides how the hit changes their spin."""
+    p, q = a.sides(), b.sides()
+    found = touch([v - u for u, v in zip(a.pos, b.pos)], p, q, HALF * a.size, HALF * b.size)
+    if not found:
         return
+    way, depth = found
+    ends = edges_inside(a, p, b, q) + edges_inside(b, q, a, p) or [a.pos, b.pos]
+    place = [sum(v) / len(ends) for v in zip(*ends)]
+    parts = []
+    for cube, sign in ((a, -1), (b, 1)):
+        half = HALF * cube.size
+        ease = half ** -3  # the bigger one is heavier, so it gives way less
+        parts.append((cube, sign, ease, 1.5 * ease / half ** 2, [v - c for v, c in zip(place, cube.pos)]))
+
+    def give(along):
+        return sum(ease + turn * dot(c, c) for _, _, ease, turn, arm in parts for c in (cross(arm, along),))
+
+    def push(along, much):
+        for cube, sign, ease, turn, arm in parts:
+            cube.vel = [v + sign * much * ease * w for v, w in zip(cube.vel, along)]
+            cube.spin = [v + sign * much * turn * c for v, c in zip(cube.spin, cross(arm, along))]
+
+    def slide():
+        one, two = ([v + c for v, c in zip(cube.vel, cross(cube.spin, arm))] for cube, _, _, _, arm in parts)
+        return [u - v for u, v in zip(one, two)]
+
+    closing = dot(slide(), way)
+    if closing > 0.2:
+        a.free = b.free = 0.0
+    if closing > 0:
+        much = (1.95 if closing > 0.2 else 1) * closing / give(way)  # cubes that only lean on each other do not rattle
+        push(way, much)
+        # the surfaces rub, which turns a glancing hit into spin
+        left = slide()
+        straight = dot(left, way)
+        rub = [v - straight * w for v, w in zip(left, way)]
+        pace = math.hypot(*rub)
+        if pace > 1e-4:
+            rub = [v / pace for v in rub]
+            push(rub, min(pace / give(rub), 0.35 * much))
+    # cubes that appear inside each other slide apart instead of jumping
+    apart = min(depth, most) / (parts[0][2] + parts[1][2])
+    for cube, sign, ease, _, _ in parts:
+        cube.pos = [v + sign * apart * ease * w for v, w in zip(cube.pos, way)]
+
+
+def collide(cubes, dt, s):
+    """Cubes are solid, however they move: they knock each other away and set each other spinning."""
     most = 2 * (s["CubeSpeed"] / 100 * 1.2 + 2) * dt
     solid = [c for c in cubes if c.age >= 0 and not c.exploded]
     for i, a in enumerate(solid):
         for b in solid[i + 1:]:
-            hit = touch((b.x - a.x, b.y - a.y, b.z - a.z), a.sides(), b.sides(), HALF * a.size, HALF * b.size)
-            if not hit:
-                continue
-            way, depth = hit
-            # the bigger one is heavier, so it gives way less
-            share_a = b.size ** 3 / (a.size ** 3 + b.size ** 3)
-            closing = max(0.0, sum((p - q) * w for p, q, w in zip(a.heading, b.heading, way)))
-            # cubes that appear inside each other slide apart instead of jumping
-            apart = min(depth, most)
-            for cube, share in ((a, -share_a), (b, 1 - share_a)):
-                cube.heading = [h + 2 * closing * share * w for h, w in zip(cube.heading, way)]
-                cube.x, cube.y, cube.z = (p + apart * share * w for p, w in zip((cube.x, cube.y, cube.z), way))
+            hit(a, b, most)
+    for cube in cubes:
+        if cube.exploded:
+            cube.scatter(cubes, dt, s)
 
 
 class Scene:
@@ -639,7 +805,7 @@ class Scene:
         for layer in self.layers:
             layer.free()
         w, h = w * self.settings["Detail"] // 100, h * self.settings["Detail"] // 100  # drawn at this size, scaled up at the end
-        self.layers = [Layer(w, h)] + [Layer(w // n, h // n) for n in (4, 4, 16, 16)]
+        self.layers = [Layer(w, h, True)] + [Layer(w // n, h // n) for n in (4, 4, 16, 16)]
         if self.cubes is None:
             # spread the cubes through the cycle so their explosions take turns
             s, self.cubes = self.settings, []
@@ -733,7 +899,7 @@ class Scene:
             self.respawn(done)
 
         while len(self.cubes) > s["CubeCount"]:
-            self.cubes.pop().table.free()
+            self.cubes.pop().free_tables()
         while len(self.cubes) < s["CubeCount"]:
             self.cubes.append(Cube(self.code, 0.0))
         burst, self.bursts = self.bursts != self.store.bursts, self.store.bursts
@@ -762,15 +928,21 @@ class Scene:
 
         full, a1, a2, b1, b2 = self.layers
         GL.glBindVertexArray(self.vao)
-        GL.glDisable(GL.GL_DEPTH_TEST)
+        GL.glEnable(GL.GL_DEPTH_TEST)
+        GL.glDepthFunc(GL.GL_LESS)
+        GL.glDepthMask(GL.GL_TRUE)
         GL.glDisable(GL.GL_CULL_FACE)
         GL.glEnable(GL.GL_BLEND)
         GL.glBlendFunc(GL.GL_ONE, GL.GL_ONE)
         GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, full.fbo)
         GL.glViewport(0, 0, full.w, full.h)
         GL.glClearColor(0, 0, 0, 1)
-        GL.glClear(GL.GL_COLOR_BUFFER_BIT)
+        GL.glClear(GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT)
         bind(2, self.atlas)
+        self.cube.use(**shared, glyphs=0, parts=1, glyphSize=GLYPH)
+        for cube in self.cubes:
+            cube.draw_box(self.cube, s)
+        GL.glDepthMask(GL.GL_FALSE)
         if s["Rain"]:
             bind(1, self.columns.id)
             bind(0, self.letters.id)
@@ -778,11 +950,11 @@ class Scene:
                           cellH=self.cell, rowStep=self.row_step(s), halfRun=self.half_run, tilt=float(s["TiltLetters"]), rainGain=s["RainBright"] / 100,
                           lead=linear(s["LeadColour"], self.hue))
             GL.glDrawArraysInstanced(GL.GL_TRIANGLE_STRIP, 0, 4, len(self.drops) * self.max_len)
-        if self.cubes:
-            self.cube.use(**shared, glyphs=0, glyphSize=GLYPH)
-            for cube in self.cubes:
-                cube.draw(self.cube, s)
+        for cube in self.cubes:
+            cube.draw(self.cube, s)
 
+        GL.glDepthMask(GL.GL_TRUE)
+        GL.glDisable(GL.GL_DEPTH_TEST)
         GL.glDisable(GL.GL_BLEND)
         if s["Glow"]:
             self.run(self.down, full, a1, 1 / full.w, 1 / full.h)

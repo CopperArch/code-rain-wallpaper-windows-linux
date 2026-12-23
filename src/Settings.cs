@@ -79,12 +79,12 @@ sealed class Settings
         return (float)Math.Clamp(CubeSize * own / 10000, 0.15, 2.5);
     }
 
-    /// Cubes that bounce are solid, so a crowd gets more room to move in and shrinks if the screen still cannot hold it.
+    /// Cubes are solid, so a crowd gets more room to move in and shrinks if the screen still cannot hold it.
     public (float Scale, float Range) Fit(float aspect)
     {
         float range = (float)CubeRange / 100, load = 0;
         int count = (int)CubeCount;
-        if (CubeMove != CubeMove.Bounce || count < 2) return (1, range);
+        if (count < 2) return (1, range);
         for (int i = 0; i < count; i++) load += MathF.Pow(SizeOf(i), 3);
         load = MathF.Cbrt(load / (8 * Math.Clamp(aspect, 0.4f, 2)));
         return (1 / Math.Max(1, load), Math.Max(range, Math.Min(1, load)));

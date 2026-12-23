@@ -1,4 +1,4 @@
-struct Glyph { float3 pos; uint code; float3 tok; uint face; float4 rnd; };
+struct Glyph { float3 pos; uint code; float3 tok; uint face; float4 rnd; }; // face: which side, and above that which part it belongs to
 struct Column { float x; float z; float head; float len; uint text; float gain; float way; float pad; };
 
 cbuffer Frame : register(b0) {
@@ -13,7 +13,7 @@ cbuffer Frame : register(b0) {
 };
 cbuffer Cube : register(b1) {
     float3 center; float age;
-    float3 axis; float omega;
+    float3 axis; float cover;      // how much of the solid block inside is there
     float explodeAt; float lifeEnd; float glyphW; float glyphH;
     float angle; float size; float power; float build;
     float fade; float3 pad1;
@@ -21,6 +21,7 @@ cbuffer Cube : register(b1) {
 StructuredBuffer<Glyph> glyphs : register(t0);
 StructuredBuffer<uint> text : register(t1);
 StructuredBuffer<Column> columns : register(t2);
+StructuredBuffer<float4> parts : register(t4); // after the blast: where each part is, and how far it has tumbled
 Texture2D atlas : register(t3);
 SamplerState samp : register(s0);
 
@@ -35,7 +36,7 @@ float3 rgb(uint c) { return palette[((c >> 16) & 255) * 7 + ((c >> 8) & 255)].rg
 float2 corner(uint v) { return float2(v & 1, v >> 1); }
 float2 glyphUV(uint ch, float2 q) { uint i = ch - 32; return (float2(i % 16, i / 16) + float2(q.x, 1 - q.y)) / float2(16, 6); }
 float2 turn(float2 v, float2 r) { return float2(v.x * r.x - v.y * r.y, v.x * r.y + v.y * r.x); }
-float4 project(float3 p) { p.xy = turn(p.xy - cam, roll); return float4(p.xy * scale, p.z * 0.5, p.z); }
+float4 project(float3 p) { p.xy = turn(p.xy - cam, roll); return float4(p.xy * scale, p.z - 0.5, p.z); }
 
 V hidden() { V o; o.pos = float4(2, 2, 2, 1); o.uv = 0; o.col = 0; o.kind = 0; return o; }
 
@@ -73,7 +74,7 @@ V VSRain(uint v : SV_VertexID, uint id : SV_InstanceID) {
 V VSCube(uint v : SV_VertexID, uint id : SV_InstanceID) {
     Glyph g = glyphs[id];
     float2 q = corner(v), off = (q - 0.5) * float2(glyphW, glyphH);
-    float3 col = rgb(g.code), p, R = FR[g.face], U = FU[g.face];
+    float3 col = rgb(g.code), p, R = FR[g.face & 7], U = FU[g.face & 7];
     float dt = age - explodeAt, bright;
     if (dt < 0) {
         // assemble: code leaves the rain and settles onto the faces
@@ -95,17 +96,12 @@ V VSCube(uint v : SV_VertexID, uint id : SV_InstanceID) {
         bright = shade * smoothstep(0, 0.25, s) * (1 + 1.6 * charge * charge);
         bright += (1 - e) * e * 1.5;
     } else {
-        // weightless: no drag, no gravity, every fragment keeps its own slow tumble
+        // weightless: every fragment drifts and tumbles on its own until it hits a cube
+        float4 part = parts[g.face >> 3];
         float a = angle;
-        float3 c0 = spin(g.tok, axis, a) * 0.91;
-        float3 dir = normalize(c0 + (g.rnd.xyz - 0.5) * 2.4);
-        float3 vel = dir * (0.22 + 0.5 * g.rnd.w * g.rnd.w + 0.12 * g.rnd.x) + cross(axis, c0) * omega * 0.6;
-        vel *= power;
-        vel.z -= 0.10;
         float3 tumble = normalize(g.rnd.yzw - 0.5 + 1e-3);
-        float ta = dt * (g.rnd.y - 0.5) * 0.9;
-        p = c0 + vel * dt + dir * power * (0.5 + 1.1 * g.rnd.z) * (1 - exp(-dt * 1.3));
-        p += spin(spin(g.pos - g.tok, axis, a), tumble, ta);
+        float ta = part.w;
+        p = part.xyz + spin(spin(g.pos - g.tok, axis, a), tumble, ta);
         R = spin(spin(R, axis, a), tumble, ta); U = spin(spin(U, axis, a), tumble, ta);
         float facing = abs(dot(cross(U, R), normalize(-(center + p))));
         bright = (0.5 + 0.6 * facing) * (1 + 3.5 * exp(-dt * 1.8)) * (1 - smoothstep(lifeEnd - fade, lifeEnd, age));
@@ -114,6 +110,15 @@ V VSCube(uint v : SV_VertexID, uint id : SV_InstanceID) {
     float3 w = center + (p + R * off.x + U * off.y) * size;
     bright *= smoothstep(1.2, 4, w.z) * saturate(1.5 - w.z / 40);
     V o; o.pos = project(w); o.uv = glyphUV(g.code & 255, q); o.col = col * bright; o.kind = 0;
+    return o;
+}
+
+// The inside of a cube: drawn first and unseen, it hides whatever is behind.
+V VSBox(uint v : SV_VertexID) {
+    if (cover <= 0) return hidden();
+    uint bit = 1u << v;
+    float3 p = float3(0x287a & bit ? 1 : -1, 0x02af & bit ? 1 : -1, 0x31e3 & bit ? 1 : -1) * 2.08 * cover;
+    V o; o.pos = project(center + spin(p, axis, angle) * size); o.uv = 0; o.col = 0; o.kind = 0;
     return o;
 }
 

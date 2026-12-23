@@ -32,19 +32,20 @@ struct FrameData
 struct PostData { public Vector2 Step, Seed; public Vector4 Back; public float Bright, Glow, Edges, Pad; }
 
 [StructLayout(LayoutKind.Sequential)]
-struct CubeData { public Vector3 Center; public float Age; public Vector3 Axis; public float Omega; public float ExplodeAt, LifeEnd, GlyphW, GlyphH, Angle, Size, Power, Build, Fade; public Vector3 Pad; }
+struct CubeData { public Vector3 Center; public float Age; public Vector3 Axis; public float Cover; public float ExplodeAt, LifeEnd, GlyphW, GlyphH, Angle, Size, Power, Build, Fade; public Vector3 Pad; }
 
 /// Device, shaders and the glyph atlas shared by every screen.
 sealed class Gpu : IDisposable
 {
     public readonly ID3D11Device Device;
     public readonly ID3D11DeviceContext Ctx;
-    public readonly ID3D11VertexShader RainVS, CubeVS, FlashVS, FullVS;
+    public readonly ID3D11VertexShader RainVS, CubeVS, BoxVS, FlashVS, FullVS;
     public readonly ID3D11PixelShader GlyphPS, DownPS, BlurPS, FinalPS;
     public readonly ID3D11ShaderResourceView Atlas, Text;
     public readonly ID3D11SamplerState Sampler;
     public readonly ID3D11BlendState Additive;
     public readonly ID3D11RasterizerState NoCull;
+    public readonly ID3D11DepthStencilState Behind; // hidden by solid cubes, hides nothing itself
     public readonly int TextLen;
 
     public Gpu()
@@ -60,6 +61,7 @@ sealed class Gpu : IDisposable
         byte[] Build(string entry, string profile) => Compiler.Compile(hlsl, entry, "Shaders.hlsl", profile).ToArray();
         RainVS = Device.CreateVertexShader(Build("VSRain", "vs_5_0"));
         CubeVS = Device.CreateVertexShader(Build("VSCube", "vs_5_0"));
+        BoxVS = Device.CreateVertexShader(Build("VSBox", "vs_5_0"));
         FlashVS = Device.CreateVertexShader(Build("VSFlash", "vs_5_0"));
         FullVS = Device.CreateVertexShader(Build("VSFull", "vs_5_0"));
         GlyphPS = Device.CreatePixelShader(Build("PSGlyph", "ps_5_0"));
@@ -80,6 +82,7 @@ sealed class Gpu : IDisposable
             RenderTargetWriteMask = ColorWriteEnable.All,
         };
         Additive = Device.CreateBlendState(blend);
+        Behind = Device.CreateDepthStencilState(new DepthStencilDescription(true, DepthWriteMask.Zero, ComparisonFunction.Less));
         NoCull = Device.CreateRasterizerState(new RasterizerDescription(CullMode.None, FillMode.Solid) { DepthClipEnable = true });
 
         Atlas = BuildAtlas();
@@ -146,20 +149,28 @@ sealed class CodeCube : IDisposable
     static readonly Vector3[] R = { new(1, 0, 0), new(-1, 0, 0), new(0, 0, 1), new(0, 0, -1), new(1, 0, 0), new(1, 0, 0) };
     static readonly Vector3[] U = { new(0, 1, 0), new(0, 1, 0), new(0, 1, 0), new(0, 1, 0), new(0, 0, 1), new(0, 0, -1) };
 
+    /// A word that came off in the blast. Place and speeds are measured from the cube's centre, in cube sizes.
+    struct Part { public Vector3 From, Place, Drift, Blast; public Vector4 Rnd; public float Turned, Rate; }
+
     readonly Gpu gpu;
-    readonly ID3D11Buffer buffer, constants;
-    readonly ID3D11ShaderResourceView view;
+    readonly ID3D11Buffer buffer, places, constants;
+    readonly ID3D11ShaderResourceView view, placeView;
+    readonly List<Part> parts = new(6 * Rows * Cols);
+    readonly Vector4[] placed4 = new Vector4[6 * Rows * Cols];
     double age, blastAge, travel;
     bool exploded, placed;
     int count;
-    float angle, omega, size = 1, range = 1;
-    Vector3 home, center, velocity, heading, axis; // home: a little out of line, so a row of cubes looks natural
+    float omega, size = 1, range = 1, free; // free: seconds since another cube last knocked it
+    readonly Body body = new();
+    Vector3 home, heading, goal; // home: a little out of line, so a row of cubes looks natural
 
     public CodeCube(Gpu gpu, double startAge, Random rng)
     {
         this.gpu = gpu; age = startAge;
         buffer = gpu.Structured<Glyph>(6 * Rows * Cols);
         view = gpu.Device.CreateShaderResourceView(buffer);
+        places = gpu.Structured<Vector4>(placed4.Length);
+        placeView = gpu.Device.CreateShaderResourceView(places);
         constants = gpu.Constant<CubeData>();
         Reset(rng);
     }
@@ -168,12 +179,13 @@ sealed class CodeCube : IDisposable
     {
         float Rand(float a, float b) => a + (b - a) * rng.NextSingle();
         home = new Vector3(Rand(-0.7f, 0.7f), Rand(-1.3f, 1.3f), Rand(15, 18.5f));
-        axis = Vector3.Normalize(new Vector3(Rand(-0.6f, 0.6f), rng.Next(2) == 0 ? 1 : -1, Rand(-0.35f, 0.35f)));
         omega = Rand(0.2f, 0.32f);
-        angle = 0; exploded = false; placed = false; velocity = default;
+        body.Spin = Vector3.Normalize(new Vector3(Rand(-0.6f, 0.6f), rng.Next(2) == 0 ? 1 : -1, Rand(-0.35f, 0.35f))) * 1e-3f;
+        body.Turn = Quaternion.Identity; body.Velocity = default; free = 99; exploded = false; placed = false;
         float Either(float v) => rng.Next(2) == 0 ? v : -v;
         heading = Vector3.Normalize(new Vector3(Either(Rand(0.5f, 0.9f)), Either(Rand(0.4f, 0.8f)), Either(Rand(0.4f, 0.8f))));
 
+        parts.Clear();
         var list = new List<Glyph>(6 * Rows * Cols);
         for (int face = 0; face < 6; face++)
         {
@@ -191,8 +203,9 @@ sealed class CodeCube : IDisposable
                     for (; col < end; col++)
                     {
                         var cell = cells[row * Cols + col];
-                        if (cell.Ch != ' ') list.Add(new Glyph { Pos = At(col), Code = cell.Packed, Tok = tok, Face = (uint)face, Rnd = rnd });
+                        if (cell.Ch != ' ') list.Add(new Glyph { Pos = At(col), Code = cell.Packed, Tok = tok, Face = (uint)(face | parts.Count << 3), Rnd = rnd });
                     }
+                    parts.Add(new Part { From = tok, Rnd = rnd });
                 }
         }
         count = list.Count;
@@ -206,70 +219,89 @@ sealed class CodeCube : IDisposable
     {
         age += dt;
         (float scale, range) = s.Fit(aspect);
-        size = s.SizeOf(slot) * scale;
+        size = s.SizeOf(slot) * scale; body.Half = Half * size;
         if (age < 0) return;
         if (exploded)
         {
             // the pieces keep the cube's momentum for a while
-            center += velocity * (float)dt;
-            velocity *= MathF.Exp(-(float)dt * 0.5f);
+            body.Center += body.Velocity * (float)dt;
+            body.Velocity *= MathF.Exp(-(float)dt * 0.5f);
             if (age > blastAge + s.FloatTime) { age = 0; Reset(rng); }
             return;
         }
-        angle += omega * (float)(s.CubeSpin / 100 * dt);
+        Turn((float)dt, omega * (float)s.CubeSpin / 100);
         Travel((float)dt, s, slot, aspect);
-        if ((s.Explode && age >= s.ExplodeAfter) || (burst && age >= Build(s))) { exploded = true; blastAge = age; }
+        if ((s.Explode && age >= s.ExplodeAfter) || (burst && age >= Build(s))) { exploded = true; blastAge = age; Burst((float)s.ExplodePower / 100); }
     }
 
     /// How far a cube may go to the sides at a given distance.
     Vector2 Room(float z, float aspect) =>
         Vector2.Max(Vector2.Zero, new Vector2(z / Scene.Fov * aspect, z / Scene.Fov) - new Vector2(2.7f * size)) * range;
 
+    /// A hit changes the spin at once; the cube then slowly gets back to its usual rate, about its new axis.
+    void Turn(float dt, float usual)
+    {
+        float rate = body.Spin.Length();
+        if (rate > 1e-5f)
+            body.Spin *= MathF.Min(6, placed ? usual + (rate - usual) * MathF.Exp(-dt * 0.25f) : usual) / rate;
+        body.Rotate(dt);
+    }
+
     void Travel(float dt, Settings s, int slot, float aspect)
     {
         float speed = (float)s.CubeSpeed / 100;
         int total = Math.Max(1, (int)s.CubeCount);
+        float near = Math.Max(17 - 6 * range, 7 + 3.7f * size), far = Math.Max(near, 17 + 9 * range);
         var rest = home + new Vector3(((slot + 0.5f) / total * 2 - 1) * 3.5f * aspect, 0, 0);
         travel += dt * speed * 0.25;
         if (s.CubeMove == CubeMove.Bounce)
         {
-            if (!placed) { center = rest; placed = true; }
-            Bounce(dt, speed, aspect);
+            if (!placed) { body.Center = rest; body.Velocity = heading * speed * 1.2f; placed = true; }
+            Bounce(dt, speed * 1.2f, aspect, near, far);
+            goal = body.Center;
             return;
         }
         float a = (float)travel + slot * MathF.Tau / total;
-        var reach = Room(home.Z, aspect);
+        // towards you and away again, each cube in its own time
+        float depth = near + (far - near) * (0.5f + 0.5f * MathF.Sin((float)travel * 0.8f + slot * 2.4f));
+        var reach = Room(depth, aspect);
         var target = s.CubeMove switch
         {
-            CubeMove.Circle => new Vector2(MathF.Cos(a), MathF.Sin(a)) * reach,
-            CubeMove.FigureEight => new Vector2(MathF.Sin(a), MathF.Sin(2 * a)) * reach,
-            CubeMove.SideToSide => new Vector2(MathF.Sin(a) * reach.X, rest.Y),
-            CubeMove.UpDown => new Vector2(rest.X, MathF.Sin(a) * reach.Y),
-            CubeMove.Wander => new Vector2(MathF.Sin(a * 0.9f) * 0.6f + MathF.Sin(a * 1.7f + slot * 2) * 0.4f, MathF.Cos(a * 1.3f) * 0.6f + MathF.Sin(a * 0.7f + slot) * 0.4f) * reach,
-            _ => new Vector2(rest.X, rest.Y),
+            CubeMove.Circle => new Vector3(MathF.Cos(a) * reach.X, MathF.Sin(a) * reach.Y, depth),
+            CubeMove.FigureEight => new Vector3(MathF.Sin(a) * reach.X, MathF.Sin(2 * a) * reach.Y, depth),
+            CubeMove.SideToSide => new Vector3(MathF.Sin(a) * reach.X, rest.Y, depth),
+            CubeMove.UpDown => new Vector3(rest.X, MathF.Sin(a) * reach.Y, depth),
+            CubeMove.Wander => new Vector3(new Vector2(MathF.Sin(a * 0.9f) * 0.6f + MathF.Sin(a * 1.7f + slot * 2) * 0.4f, MathF.Cos(a * 1.3f) * 0.6f + MathF.Sin(a * 0.7f + slot) * 0.4f) * reach, depth),
+            _ => rest,
         };
-        var goal = new Vector3(target, home.Z);
-        if (!placed) { center = goal; placed = true; }
-        // easing towards the target keeps changes of style smooth
-        var next = Vector3.Lerp(center, goal, 1 - MathF.Exp(-dt * 4));
-        if (dt > 0) velocity = (next - center) / dt;
-        center = next;
+        if (!placed) { body.Center = goal = target; placed = true; }
+        // drawn along the path as if by a spring; a knocked cube flies wherever the hit sent it before that takes hold again
+        free += dt;
+        float hold = MathF.Pow(Math.Min(1, free / 5), 2);
+        var along = dt > 0 ? (target - goal) / dt : default;
+        if (along.Length() > 10) along *= 10 / along.Length(); // a changed setting moves the path at once
+        goal = target;
+        body.Velocity += ((goal - body.Center) * 1.5f + (along - body.Velocity) * 2) * hold * dt;
+        body.Center += body.Velocity * dt;
+        Stay(dt, aspect, near, far);
     }
 
     /// Straight on, in all three directions, until a wall or another cube is in the way.
-    void Bounce(float dt, float speed, float aspect)
+    void Bounce(float dt, float usual, float aspect, float near, float far)
     {
         // a knock can take nearly all of a cube's speed, so it picks up again
-        float pace = heading.Length();
-        heading = pace < 0.01f ? new Vector3(0, 0, 1) : heading * (1 + (1 / pace - 1) * (1 - MathF.Exp(-dt)));
-        velocity = heading * speed * 1.2f;
-        center += velocity * dt;
+        float pace = body.Velocity.Length();
+        body.Velocity = pace < 0.01f ? new Vector3(0, 0, usual) : body.Velocity * (1 + (usual / pace - 1) * (1 - MathF.Exp(-dt)));
+        body.Center += body.Velocity * dt;
+        Stay(dt, aspect, near, far);
+    }
 
-        float near = Math.Max(17 - 6 * range, 7 + 3.7f * size), far = Math.Max(near, 17 + 9 * range);
-        var side = Room(Math.Clamp(center.Z, near, far), aspect);
-        Keep(ref center.X, ref heading.X, -side.X, side.X, dt);
-        Keep(ref center.Y, ref heading.Y, -side.Y, side.Y, dt);
-        Keep(ref center.Z, ref heading.Z, near, far, dt);
+    void Stay(float dt, float aspect, float near, float far)
+    {
+        var side = Room(Math.Clamp(body.Center.Z, near, far), aspect);
+        Keep(ref body.Center.X, ref body.Velocity.X, -side.X, side.X, dt);
+        Keep(ref body.Center.Y, ref body.Velocity.Y, -side.Y, side.Y, dt);
+        Keep(ref body.Center.Z, ref body.Velocity.Z, near, far, dt);
     }
 
     static void Keep(ref float place, ref float way, float low, float high, float dt)
@@ -281,48 +313,118 @@ sealed class CodeCube : IDisposable
         place += Math.Clamp(inside - place, -12 * dt, 12 * dt);
     }
 
-    /// Cubes that bounce are solid: they knock each other away.
+    /// Cubes are solid, however they move: they knock each other away and set each other spinning.
     public static void Collide(List<CodeCube> cubes, float dt, Settings s)
     {
-        if (s.CubeMove != CubeMove.Bounce) return;
-        float most = ((float)s.CubeSpeed / 100 * 1.2f + 2) * dt;
+        float most = 2 * ((float)s.CubeSpeed / 100 * 1.2f + 2) * dt;
         for (int i = 0; i < cubes.Count; i++)
             for (int j = i + 1; j < cubes.Count; j++)
-            {
-                CodeCube a = cubes[i], b = cubes[j];
-                if (a.age < 0 || b.age < 0 || a.exploded || b.exploded) continue;
-                if (!Solid.Touch(b.center - a.center, Quaternion.CreateFromAxisAngle(a.axis, a.angle), Quaternion.CreateFromAxisAngle(b.axis, b.angle), Half * a.size, Half * b.size, out var normal, out float depth)) continue;
-                // the bigger one is heavier, so it gives way less
-                float weightA = MathF.Pow(a.size, 3), weightB = MathF.Pow(b.size, 3), shareA = weightB / (weightA + weightB), shareB = 1 - shareA;
-                float closing = Vector3.Dot(a.heading - b.heading, normal);
-                if (closing > 0) { a.heading -= normal * (2 * closing * shareA); b.heading += normal * (2 * closing * shareB); }
-                // cubes that appear inside each other slide apart instead of jumping
-                var apart = normal * Math.Min(depth, 2 * most);
-                a.center -= apart * shareA; b.center += apart * shareB;
-            }
+                if (cubes[i].Solid && cubes[j].Solid && Body.Hit(cubes[i].body, cubes[j].body, most)) cubes[i].free = cubes[j].free = 0;
+        foreach (var cube in cubes)
+            if (cube.exploded) cube.Scatter(cubes, dt, s);
     }
+
+    /// Every word gets its own way to fly, on top of what the cube was doing.
+    void Burst(float power)
+    {
+        var all = CollectionsMarshal.AsSpan(parts);
+        foreach (ref var part in all)
+        {
+            var r = part.Rnd;
+            part.Place = Vector3.Transform(part.From, body.Turn) * 0.91f;
+            var way = Vector3.Normalize(part.Place + (new Vector3(r.X, r.Y, r.Z) - new Vector3(0.5f)) * 2.4f);
+            part.Drift = (way * (0.22f + 0.5f * r.W * r.W + 0.12f * r.X) + Vector3.Cross(body.Spin, part.Place) * 0.6f) * power - new Vector3(0, 0, 0.1f);
+            part.Blast = way * power * (0.65f + 1.43f * r.Z);
+            part.Turned = 0; part.Rate = (r.Y - 0.5f) * 0.9f;
+        }
+    }
+
+    /// Moves the parts. They bounce off cubes that are still whole, and push them a little.
+    void Scatter(List<CodeCube> cubes, float dt, Settings s)
+    {
+        var all = CollectionsMarshal.AsSpan(parts);
+        float slow = MathF.Exp(-dt * 1.3f);
+        foreach (ref var part in all)
+        {
+            part.Place += (part.Drift + part.Blast) * dt;
+            part.Blast *= slow;
+            part.Turned += part.Rate * dt;
+        }
+        float weight = body.Weight / Math.Max(1, all.Length);
+        foreach (var cube in cubes)
+        {
+            float block = cube.body.Half * cube.Cover(s);
+            if (block <= 0) continue;
+            block += 0.12f * size;
+            var into = Quaternion.Conjugate(cube.body.Turn);
+            foreach (ref var part in all)
+            {
+                var at = body.Center + part.Place * size;
+                var inside = Vector3.Transform(at - cube.body.Center, into);
+                var far = Vector3.Abs(inside);
+                float most = Math.Max(far.X, Math.Max(far.Y, far.Z));
+                if (most >= block) continue;
+                int side = most == far.X ? 0 : most == far.Y ? 1 : 2;
+                Vector3 normal = default;
+                normal[side] = inside[side] < 0 ? -1 : 1;
+                normal = Vector3.Transform(normal, cube.body.Turn);
+                part.Place += normal * (Math.Min(block - most, 10 * dt) / size);
+                float closing = Vector3.Dot(body.Velocity + (part.Drift + part.Blast) * size - cube.body.SpeedAt(at - cube.body.Center), normal);
+                if (closing >= 0) continue;
+                float blast = Vector3.Dot(part.Blast, normal), turned = blast < 0 ? -1.6f * blast : 0;
+                part.Blast += normal * turned;
+                part.Drift += normal * (-1.6f * closing / size - turned);
+                part.Rate = -MathF.CopySign(Math.Min(3, MathF.Abs(part.Rate) - 0.5f * closing), part.Rate);
+                cube.body.Push(at, normal * (1.6f * closing * weight));
+            }
+        }
+        for (int i = 0; i < all.Length; i++) placed4[i] = new Vector4(all[i].Place, all[i].Turned);
+        gpu.Ctx.UpdateSubresource(placed4, places);
+    }
+
+    /// How much of the solid block inside is there: it grows as the code settles and is gone after the blast.
+    float Cover(Settings s)
+    {
+        if (!Solid) return 0;
+        float charge = s.Explode ? Math.Clamp((float)(age - s.ExplodeAfter) / 1.8f + 1, 0, 1) : 0;
+        return Math.Clamp((float)(age / Build(s)) * 4 - 3, 0, 1) * (1 - 0.09f * charge * charge * (3 - 2 * charge));
+    }
+
+    bool Solid => age >= 0 && !exploded;
 
     /// Expanding ring that brightens the rain: xy = place, z = radius, w = strength.
     public Vector4 Wave(Settings s)
     {
         if (!exploded) return default;
         float t = (float)(age - blastAge);
-        return new Vector4(center.X / center.Z * 14, center.Y / center.Z * 14, t * 3.5f, MathF.Exp(-t * 0.6f) * MathF.Min(2, (float)s.ExplodePower / 100));
+        return new Vector4(body.Center.X / body.Center.Z * 14, body.Center.Y / body.Center.Z * 14, t * 3.5f, MathF.Exp(-t * 0.6f) * MathF.Min(2, (float)s.ExplodePower / 100));
     }
 
-    public void Draw(Settings s)
+    /// Draws the block that hides what is behind the cube. All cubes do this before anything else is drawn.
+    public void DrawBox(Settings s)
     {
         if (age < 0) return;
         double blast = exploded ? blastAge : s.Explode ? s.ExplodeAfter : age + 1000;
+        var turn = body.Turn;
+        float sin = new Vector3(turn.X, turn.Y, turn.Z).Length();
         var data = new CubeData
         {
-            Center = center, Age = (float)age, Axis = axis, Omega = omega * (float)s.CubeSpin / 100,
+            Center = body.Center, Age = (float)age, Axis = sin > 1e-5f ? new Vector3(turn.X, turn.Y, turn.Z) / sin : Vector3.UnitY, Cover = Cover(s),
             ExplodeAt = (float)blast, LifeEnd = (float)(blast + s.FloatTime), GlyphW = GlyphW, GlyphH = GlyphH,
-            Angle = angle, Size = size, Power = (float)s.ExplodePower / 100, Build = (float)Build(s),
+            Angle = 2 * MathF.Atan2(sin, turn.W), Size = size, Power = (float)s.ExplodePower / 100, Build = (float)Build(s),
             Fade = (float)Math.Min(7, s.FloatTime * 0.4),
         };
         gpu.Ctx.UpdateSubresource(in data, constants);
         gpu.Ctx.VSSetConstantBuffer(1, constants);
+        gpu.Ctx.VSSetShader(gpu.BoxVS);
+        gpu.Ctx.Draw(14, 0);
+    }
+
+    public void Draw()
+    {
+        if (age < 0) return;
+        gpu.Ctx.VSSetConstantBuffer(1, constants);
+        gpu.Ctx.VSSetShaderResource(4, placeView);
         gpu.Ctx.VSSetShaderResource(0, view);
         gpu.Ctx.VSSetShader(gpu.FlashVS);
         gpu.Ctx.DrawInstanced(4, 1, 0, 0);
@@ -330,7 +432,7 @@ sealed class CodeCube : IDisposable
         gpu.Ctx.DrawInstanced(4, (uint)count, 0, 0);
     }
 
-    public void Dispose() { view.Dispose(); buffer.Dispose(); constants.Dispose(); }
+    public void Dispose() { view.Dispose(); buffer.Dispose(); placeView.Dispose(); places.Dispose(); constants.Dispose(); }
 }
 
 /// The whole picture for one screen, drawn into any render target.
@@ -352,6 +454,8 @@ sealed class Scene : IDisposable
     int detail;
     readonly string display;
     readonly float aspect;
+    ID3D11Texture2D depth = null!;
+    ID3D11DepthStencilView depthView = null!;
     Target hdr = null!, a1 = null!, a2 = null!, b1 = null!, b2 = null!;
     readonly ID3D11Buffer frame, post;
     readonly List<CodeCube> cubes = new();
@@ -408,11 +512,13 @@ sealed class Scene : IDisposable
         detail = percent;
         int tw = w * percent / 100, th = h * percent / 100;
         hdr = Make(tw, th);
+        depth = gpu.Device.CreateTexture2D(new Texture2DDescription(Format.D32_Float, (uint)hdr.W, (uint)hdr.H, 1, 1, BindFlags.DepthStencil));
+        depthView = gpu.Device.CreateDepthStencilView(depth);
         a1 = Make(tw / 4, th / 4); a2 = Make(tw / 4, th / 4);
         b1 = Make(tw / 16, th / 16); b2 = Make(tw / 16, th / 16);
     }
 
-    void FreeTargets() { hdr.Dispose(); a1.Dispose(); a2.Dispose(); b1.Dispose(); b2.Dispose(); }
+    void FreeTargets() { depthView.Dispose(); depth.Dispose(); hdr.Dispose(); a1.Dispose(); a2.Dispose(); b1.Dispose(); b2.Dispose(); }
 
     static float RowStep(float cell, double degrees)
     {
@@ -583,16 +689,21 @@ sealed class Scene : IDisposable
         c.PSSetSampler(0, gpu.Sampler);
         c.OMSetBlendState(gpu.Additive);
         Begin(hdr.Rtv, hdr.W, hdr.H);
+        c.OMSetRenderTargets(hdr.Rtv, depthView);
         c.ClearRenderTargetView(hdr.Rtv, new Color4(0, 0, 0, 1));
+        c.ClearDepthStencilView(depthView, DepthStencilClearFlags.Depth, 1, 0);
         c.IASetPrimitiveTopology(PrimitiveTopology.TriangleStrip);
         c.VSSetConstantBuffer(0, frame);
         c.VSSetShaderResource(1, gpu.Text);
         c.VSSetShaderResource(2, columnView!);
         c.PSSetShaderResource(3, gpu.Atlas);
         c.PSSetShader(gpu.GlyphPS);
+        c.OMSetDepthStencilState(null);
+        foreach (var cube in cubes) cube.DrawBox(s);
+        c.OMSetDepthStencilState(gpu.Behind);
         c.VSSetShader(gpu.RainVS);
         if (s.Rain) c.DrawInstanced(4, (uint)(columns.Length * maxLen), 0, 0);
-        foreach (var cube in cubes) cube.Draw(s);
+        foreach (var cube in cubes) cube.Draw();
 
         c.OMSetBlendState(null);
         c.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);

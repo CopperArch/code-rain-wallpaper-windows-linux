@@ -14,7 +14,7 @@ const SCHEMES = {
   "Neon": [[0xff2ec4, 0x2ef2ff, 0xb45cff, 0xff5ce1, 0x5c8cff, 0x5cfff0, 0x7a4dc9]],
   "Gold": [[0xffd23d, 0xffe68c, 0xfff3c4, 0xe8a82e, 0xffc44d, 0xf2cf7a, 0x9c7a32]],
 };
-const s = { scheme: "Original mix", angle: 0, speed: 100, amount: 100, cubes: 3, size1: 100, size2: 100, size3: 100, size4: 100, size5: 100, size6: 100, cubeMove: "Still", cubeSpeed: 100, explode: 24, power: 100, view: "Drift", viewSpeed: 100, glow: 100 };
+const s = { scheme: "Original mix", angle: 0, speed: 100, amount: 100, cubes: 3, size1: 100, size2: 100, size3: 100, size4: 100, size5: 100, size6: 100, cubeMove: "Bounce", cubeSpeed: 100, explode: 24, power: 100, view: "Drift", viewSpeed: 100, glow: 100 };
 const FIELDS = [
   ["scheme", "Colours", Object.keys(SCHEMES).map((n) => [n, n])],
   ["angle", "Rain direction", [["Down", 0], ["Up", 180], ["Left", 270], ["Right", 90], ["Diagonal", 45]]],
@@ -85,7 +85,7 @@ function program(vertex, fragment) {
   }
   gl.linkProgram(id);
   if (!gl.getProgramParameter(id, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(id));
-  const INTS = new Set(["src", "glowA", "glowB", "atlas", "letters", "columns", "glyphs", "textLen", "maxLen", "flash"]);
+  const INTS = new Set(["src", "glowA", "glowB", "atlas", "letters", "columns", "glyphs", "parts", "textLen", "maxLen", "flash"]);
   return (values) => {
     gl.useProgram(id);
     for (const [name, v] of Object.entries(values)) {
@@ -120,13 +120,19 @@ function table() {
   } };
 }
 
-function layer(w, h) {
+function layer(w, h, deep) {
   w = Math.max(1, w | 0); h = Math.max(1, h | 0);
   const tex = texture(gl.LINEAR, gl.LINEAR), fbo = gl.createFramebuffer();
   gl.texStorage2D(gl.TEXTURE_2D, 1, gl.R11F_G11F_B10F, w, h);
   gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-  return { w, h, tex, fbo, free() { gl.deleteTexture(tex); gl.deleteFramebuffer(fbo); } };
+  const depth = deep ? gl.createRenderbuffer() : null;
+  if (deep) {
+    gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+  }
+  return { w, h, tex, fbo, free() { gl.deleteTexture(tex); gl.deleteRenderbuffer(depth); gl.deleteFramebuffer(fbo); } };
 }
 
 function drawAtlas() {
@@ -148,15 +154,16 @@ function drawAtlas() {
 let aspect = 1;
 
 class Cube {
-  constructor(age) { this.table = table(); this.age = age; this.travel = 0; this.reset(); }
+  constructor(age) { this.table = table(); this.places = table(); this.age = age; this.travel = 0; this.reset(); }
 
   reset() {
     this.home = [rand(-0.7, 0.7), rand(-1.3, 1.3), rand(15, 18.5)]; // a little out of line, so a row of cubes looks natural
     const a = [rand(-0.6, 0.6), pick([-1, 1]), rand(-0.35, 0.35)], len = Math.hypot(...a), way = [0.5, 0.4, 0.4].map((v) => rand(v, v + 0.4) * pick([-1, 1]));
-    this.axis = a.map((v) => v / len); this.omega = rand(0.2, 0.32); this.angle = 0;
-    this.exploded = this.placed = false; this.pos = [...this.home]; this.vel = [0, 0, 0];
+    this.omega = rand(0.2, 0.32); this.spin = a.map((v) => v / len * this.omega); this.turn = [0, 0, 0, 1];
+    this.exploded = this.placed = false; this.free = 99; this.pos = [...this.home]; this.vel = [0, 0, 0];
     this.heading = way.map((v) => v / Math.hypot(...way));
     const data = [];
+    this.parts = [];
     for (let face = 0; face < 6; face++) {
       const R = FACE_R[face], U = FACE_U[face], N = cross(U, R), cells = take(ROWS * COLS);
       for (let row = 0; row < ROWS; row++) for (let col = 0; col < COLS;) {
@@ -165,11 +172,13 @@ class Cube {
         let end = col;
         while (end < COLS && cell(end)[1] === cell(col)[1]) end++;
         const middle = at((col + end - 1) / 2), rnd = [rand(), rand(), rand(), rand()];
-        for (; col < end; col++) if ((cell(col)[0] & 255) !== 32) data.push(...at(col), cell(col)[0], ...middle, face, ...rnd);
+        for (; col < end; col++) if ((cell(col)[0] & 255) !== 32) data.push(...at(col), cell(col)[0], ...middle, face + 8 * this.parts.length, ...rnd);
+        this.parts.push({ from: middle, rnd });
       }
     }
     this.count = data.length / 12;
     this.table.fill(data);
+    this.places.fill([0]);
   }
 
   step(dt, slot, burst) {
@@ -182,46 +191,115 @@ class Cube {
       if (this.age > this.blast + FLOAT_TIME) { this.age = 0; this.reset(); }
       return;
     }
-    this.angle += this.omega * dt;
-    const speed = s.cubeSpeed / 100, rest = [((slot + 0.5) / s.cubes * 2 - 1) * 3.5 * aspect + this.home[0], this.home[1], this.home[2]];
+    this.rotate(dt);
+    const near = Math.max(11.6, 7 + 3.7 * this.size), far = Math.max(near, 25), speed = s.cubeSpeed / 100, rest = [((slot + 0.5) / s.cubes * 2 - 1) * 3.5 * aspect + this.home[0], this.home[1], this.home[2]];
     this.travel += dt * speed * 0.25;
     if (s.cubeMove === "Bounce") {
-      if (!this.placed) { this.pos = rest; this.placed = true; }
-      this.bounce(dt, speed);
+      if (!this.placed) { this.pos = rest; this.vel = this.heading.map((v) => v * speed * 1.2); this.placed = true; }
+      this.bounce(dt, speed * 1.2, near, far);
+      this.goal = [...this.pos];
     } else {
-      const a = this.travel + slot * TAU / s.cubes, reach = this.room(this.home[2]);
-      const target = s.cubeMove === "Circle" ? [Math.cos(a) * reach[0], Math.sin(a) * reach[1], rest[2]] : s.cubeMove === "Eight" ? [Math.sin(a) * reach[0], Math.sin(2 * a) * reach[1], rest[2]] : rest;
-      if (!this.placed) { this.pos = [...target]; this.placed = true; }
-      const k = 1 - Math.exp(-dt * 4), move = target.map((t, i) => (t - this.pos[i]) * k);
-      this.pos = this.pos.map((p, i) => p + move[i]);
-      if (dt > 0) this.vel = move.map((m) => m / dt);
+      const a = this.travel + slot * TAU / s.cubes, depth = near + (far - near) * (0.5 + 0.5 * Math.sin(this.travel * 0.8 + slot * 2.4)), reach = this.room(depth); // towards you and away again
+      const target = s.cubeMove === "Circle" ? [Math.cos(a) * reach[0], Math.sin(a) * reach[1], depth] : s.cubeMove === "Eight" ? [Math.sin(a) * reach[0], Math.sin(2 * a) * reach[1], depth] : rest;
+      if (!this.placed) { this.pos = [...target]; this.goal = target; this.placed = true; }
+      // drawn along the path as if by a spring; a knocked cube flies wherever the hit sent it before that takes hold again
+      this.free += dt;
+      const hold = Math.min(1, this.free / 5) ** 2;
+      const along = target.map((t, i) => dt > 0 ? clamp((t - this.goal[i]) / dt, 6) : 0);
+      this.goal = target;
+      this.vel = this.vel.map((v, i) => v + ((target[i] - this.pos[i]) * 1.5 + (along[i] - v) * 2) * hold * dt);
+      this.pos = this.pos.map((p, i) => p + this.vel[i] * dt);
+      this.stay(dt, near, far);
     }
-    if (this.age >= s.explode || (burst && this.age >= BUILD)) { this.exploded = true; this.blast = this.age; }
+    if (this.age >= s.explode || (burst && this.age >= BUILD)) { this.exploded = true; this.blast = this.age; this.burst(); }
   }
 
   /// How far a cube may go to the sides at a given distance.
   room(z) { return [z / FOV * aspect, z / FOV].map((v) => Math.max(0, v - 2.7 * this.size) * 0.9); }
 
+  /// A hit changes the spin at once; the cube then slowly gets back to its usual rate, about its new axis.
+  rotate(dt) {
+    const rate = Math.hypot(...this.spin), now = Math.min(6, this.omega + (rate - this.omega) * Math.exp(-dt * 0.25));
+    if (rate < 1e-5) return;
+    this.spin = this.spin.map((v) => v / rate * now);
+    const h = Math.sin(now * dt / 2) / now, [a, b, c] = this.spin.map((v) => v * h), d = Math.cos(now * dt / 2), [x, y, z, w] = this.turn;
+    const q = [d * x + a * w + b * z - c * y, d * y - a * z + b * w + c * x, d * z + a * y - b * x + c * w, d * w - a * x - b * y - c * z], size = Math.hypot(...q);
+    this.turn = q.map((v) => v / size);
+  }
+
   /// Straight on, in all three directions, until a wall or another cube is in the way.
-  bounce(dt, speed) {
+  bounce(dt, usual, near, far) {
     // a knock can take nearly all of a cube's speed, so it picks up again
-    const pace = Math.hypot(...this.heading), gain = 1 + (1 / pace - 1) * (1 - Math.exp(-dt));
-    this.heading = pace < 0.01 ? [0, 0, 1] : this.heading.map((v) => v * gain);
-    this.vel = this.heading.map((v) => v * speed * 1.2);
+    const pace = Math.hypot(...this.vel), gain = 1 + (usual / pace - 1) * (1 - Math.exp(-dt));
+    this.vel = pace < 0.01 ? [0, 0, usual] : this.vel.map((v) => v * gain);
     this.pos = this.pos.map((p, i) => p + this.vel[i] * dt);
-    const near = Math.max(11.6, 7 + 3.7 * this.size), far = Math.max(near, 25), [x, y] = this.room(Math.max(near, Math.min(far, this.pos[2])));
+    this.stay(dt, near, far);
+  }
+
+  stay(dt, near, far) {
+    const [x, y] = this.room(Math.max(near, Math.min(far, this.pos[2])));
     [[-x, x], [-y, y], [near, far]].forEach(([low, high], i) => {
       const p = this.pos[i];
       if (p >= low && p <= high) return;
-      this.heading[i] = Math.abs(this.heading[i]) * (p < low ? 1 : -1);
+      this.vel[i] = Math.abs(this.vel[i]) * (p < low ? 1 : -1);
       this.pos[i] += clamp(Math.max(low, Math.min(high, p)) - p, 12 * dt); // glides back in from far outside
     });
   }
 
-  /// The directions its three pairs of faces point in, turned as the shader turns them.
+  /// Every word gets its own way to fly, on top of what the cube was doing. Measured from the centre, in cube sizes.
+  burst() {
+    const sides = this.sides(), power = s.power / 100;
+    for (const part of this.parts) {
+      const [x, y, z, w] = part.rnd;
+      part.place = [0, 1, 2].map((i) => 0.91 * (part.from[0] * sides[0][i] + part.from[1] * sides[1][i] + part.from[2] * sides[2][i]));
+      const way = part.place.map((v, i) => v + (part.rnd[i] - 0.5) * 2.4), len = Math.hypot(...way), whirl = cross(this.spin, part.place);
+      part.drift = way.map((v, i) => (v / len * (0.22 + 0.5 * w * w + 0.12 * x) + whirl[i] * 0.6) * power - (i === 2 ? 0.1 : 0));
+      part.rush = way.map((v) => v / len * power * (0.65 + 1.43 * z));
+      part.turned = 0; part.rate = (y - 0.5) * 0.9;
+    }
+  }
+
+  /// Moves the parts. They bounce off cubes that are still whole, and push them a little.
+  scatter(cubes, dt) {
+    const slow = Math.exp(-dt * 1.3), size = this.size, weight = (HALF * size) ** 3 / this.parts.length;
+    for (const part of this.parts) {
+      for (let i = 0; i < 3; i++) { part.place[i] += (part.drift[i] + part.rush[i]) * dt; part.rush[i] *= slow; }
+      part.turned += part.rate * dt;
+    }
+    for (const cube of cubes) {
+      const half = HALF * cube.size, cover = cube.cover(), block = half * cover + 0.12 * size, sides = cube.sides();
+      if (cover <= 0) continue;
+      for (const part of this.parts) {
+        const arm = part.place.map((v, i) => this.pos[i] + v * size - cube.pos[i]), inside = sides.map((way) => dot(arm, way)), far = inside.map(Math.abs), most = Math.max(...far);
+        if (most >= block) continue;
+        const side = far.indexOf(most), normal = sides[side].map((v) => inside[side] < 0 ? -v : v), out = Math.min(block - most, 10 * dt) / size;
+        const turning = cross(cube.spin, arm), closing = dot(normal, normal.map((_, i) => this.vel[i] + (part.drift[i] + part.rush[i]) * size - cube.vel[i] - turning[i]));
+        for (let i = 0; i < 3; i++) part.place[i] += normal[i] * out;
+        if (closing >= 0) continue;
+        const back = Math.max(0, -1.6 * dot(part.rush, normal)), push = normal.map((v) => v * 1.6 * closing * weight), twist = cross(arm, push);
+        for (let i = 0; i < 3; i++) {
+          part.rush[i] += normal[i] * back;
+          part.drift[i] += normal[i] * (-1.6 * closing / size - back);
+          cube.vel[i] += push[i] / half ** 3;
+          cube.spin[i] += twist[i] * 1.5 / half ** 5;
+        }
+        part.rate = Math.min(3, Math.abs(part.rate) - 0.5 * closing) * (part.rate < 0 ? 1 : -1);
+      }
+    }
+    this.places.fill(this.parts.flatMap((part) => [...part.place, part.turned]));
+  }
+
+  /// How much of the solid block inside is there: it grows as the code settles and is gone after the blast.
+  cover() {
+    if (this.age < 0 || this.exploded) return 0;
+    const charge = Math.max(0, Math.min(1, (this.age - s.explode) / 1.8 + 1));
+    return Math.max(0, Math.min(1, this.age / BUILD * 4 - 3)) * (1 - 0.09 * charge * charge * (3 - 2 * charge));
+  }
+
+  /// The directions its three pairs of faces point in.
   sides() {
-    const k = this.axis, c = Math.cos(this.angle), n = Math.sin(this.angle);
-    return [[1, 0, 0], [0, 1, 0], [0, 0, 1]].map((v) => { const w = cross(k, v), d = dot(k, v) * (1 - c); return v.map((x, i) => x * c + w[i] * n + k[i] * d); });
+    const [x, y, z, w] = this.turn;
+    return [[1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w)], [2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w)], [2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y)]];
   }
 
   wave() {
@@ -229,20 +307,34 @@ class Cube {
     return this.exploded ? [this.pos[0] / this.pos[2] * 14, this.pos[1] / this.pos[2] * 14, t * 3.5, Math.exp(-t * 0.6) * Math.min(2, s.power / 100)] : [0, 0, 0, 0];
   }
 
+  /// Where it is and how it is turned, for the shaders.
+  shape() {
+    const [x, y, z, w] = this.turn, sin = Math.hypot(x, y, z);
+    return { center: this.pos, axis: sin > 1e-5 ? [x / sin, y / sin, z / sin] : [0, 1, 0], angle: 2 * Math.atan2(sin, w), size: this.size };
+  }
+
+  /// Draws the block that hides what is behind the cube. All cubes do this before anything else is drawn.
+  drawBox(use) {
+    const cover = this.cover();
+    if (cover <= 0) return;
+    use({ ...this.shape(), cover, flash: 2 });
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 14);
+  }
+
   draw(use) {
     if (this.age < 0) return;
     const blast = this.exploded ? this.blast : s.explode;
-    bind(0, this.table.id);
-    use({ center: this.pos, axis: this.axis, age: this.age, omega: this.omega, explodeAt: blast, lifeEnd: blast + FLOAT_TIME, angle: this.angle, size: this.size, power: s.power / 100, build: BUILD, fade: 7, flash: 1 });
+    bind(1, this.places.id); bind(0, this.table.id);
+    use({ ...this.shape(), age: this.age, explodeAt: blast, lifeEnd: blast + FLOAT_TIME, power: s.power / 100, build: BUILD, fade: 7, flash: 1 });
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, 1);
     use({ flash: 0 });
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.count);
   }
 }
 
-/// Cubes that bounce are solid, so a crowd shrinks if the screen cannot hold it.
+/// Cubes are solid, so a crowd shrinks if the screen cannot hold it.
 function fit() {
-  if (s.cubeMove !== "Bounce" || s.cubes < 2) return 1;
+  if (s.cubes < 2) return 1;
   let load = 0;
   for (let n = 1; n <= s.cubes; n++) load += (s[`size${n}`] / 100) ** 3;
   return 1 / Math.max(1, Math.cbrt(load / (8 * Math.max(0.4, Math.min(2, aspect)))));
@@ -264,21 +356,54 @@ function touch(between, a, b, halfA, halfB) {
   return best;
 }
 
-/// Cubes that bounce are solid: they knock each other away.
+/// The ends of the parts of one cube's edges that are inside the other.
+function edgesInside(from, sides, other, axes, ends) {
+  const h = HALF * from.size, H = HALF * other.size;
+  for (let edge = 0; edge < 12; edge++) {
+    const k = edge >> 2, p = (edge & 1) * 2 - 1, q = (edge & 2) - 1, way = sides[k].map((v) => 2 * h * v);
+    const one = from.pos.map((c, i) => c + h * (-sides[k][i] + p * sides[(k + 1) % 3][i] + q * sides[(k + 2) % 3][i])), off = one.map((v, i) => v - other.pos[i]);
+    let low = 0, high = 1;
+    for (const axis of axes) {
+      const start = dot(off, axis), run = dot(way, axis);
+      if (Math.abs(run) < 1e-6) { if (Math.abs(start) > H) high = -1; continue; }
+      const u = (-H - start) / run, v = (H - start) / run;
+      low = Math.max(low, Math.min(u, v)); high = Math.min(high, Math.max(u, v));
+    }
+    if (low <= high) for (const t of [low, high]) ends.push(one.map((v, i) => v + way[i] * t));
+  }
+}
+
+/// Cubes are solid, however they move: they knock each other away, and where they touch decides how the hit changes their spin.
 function collide(cubes, dt) {
-  if (s.cubeMove !== "Bounce") return;
   const solid = cubes.filter((c) => c.age >= 0 && !c.exploded), most = 2 * (s.cubeSpeed / 100 * 1.2 + 2) * dt;
   solid.forEach((a, i) => solid.slice(i + 1).forEach((b) => {
-    const hit = touch(b.pos.map((v, k) => v - a.pos[k]), a.sides(), b.sides(), HALF * a.size, HALF * b.size);
+    const p = a.sides(), q = b.sides(), hit = touch(b.pos.map((v, k) => v - a.pos[k]), p, q, HALF * a.size, HALF * b.size);
     if (!hit) return;
+    const ends = [];
+    edgesInside(a, p, b, q, ends); edgesInside(b, q, a, p, ends);
+    const place = [0, 1, 2].map((k) => ends.length ? ends.reduce((t, e) => t + e[k], 0) / ends.length : (a.pos[k] + b.pos[k]) / 2);
     // the bigger one is heavier, so it gives way less
-    const shareA = b.size ** 3 / (a.size ** 3 + b.size ** 3), closing = Math.max(0, dot(a.heading.map((v, k) => v - b.heading[k]), hit.way));
-    const apart = Math.min(hit.depth, most); // cubes that appear inside each other slide apart instead of jumping
-    for (const [cube, share] of [[a, -shareA], [b, 1 - shareA]]) {
-      cube.heading = cube.heading.map((v, k) => v + 2 * closing * share * hit.way[k]);
-      cube.pos = cube.pos.map((v, k) => v + apart * share * hit.way[k]);
+    const side = [[a, -1], [b, 1]].map(([cube, sign]) => { const h = HALF * cube.size, ease = 1 / h ** 3; return { cube, sign, ease, turn: 1.5 * ease / h ** 2, arm: place.map((v, k) => v - cube.pos[k]) }; });
+    const ease = (way) => side.reduce((t, o) => { const c = cross(o.arm, way); return t + o.ease + o.turn * dot(c, c); }, 0);
+    const slide = () => { const [u, v] = side.map((o) => { const c = cross(o.cube.spin, o.arm); return o.cube.vel.map((x, k) => x + c[k]); }); return u.map((x, k) => x - v[k]); };
+    const push = (way, much) => side.forEach((o) => {
+      const c = cross(o.arm, way);
+      o.cube.vel = o.cube.vel.map((v, k) => v + o.sign * much * o.ease * way[k]);
+      o.cube.spin = o.cube.spin.map((v, k) => v + o.sign * much * o.turn * c[k]);
+    });
+    const closing = dot(slide(), hit.way);
+    if (closing > 0.2) a.free = b.free = 0;
+    if (closing > 0) {
+      const much = (closing > 0.2 ? 1.95 : 1) * closing / ease(hit.way); // cubes that only lean on each other do not rattle
+      push(hit.way, much);
+      // the surfaces rub, which turns a glancing hit into spin
+      const left = slide(), straight = dot(left, hit.way), rub = left.map((v, k) => v - straight * hit.way[k]), pace = Math.hypot(...rub);
+      if (pace > 1e-4) { const way = rub.map((v) => v / pace); push(way, Math.min(pace / ease(way), 0.35 * much)); }
     }
+    const apart = Math.min(hit.depth, most) / (side[0].ease + side[1].ease); // cubes that appear inside each other slide apart instead of jumping
+    side.forEach((o) => { o.cube.pos = o.cube.pos.map((v, k) => v + o.sign * apart * o.ease * hit.way[k]); });
   }));
+  cubes.forEach((c) => { if (c.exploded) c.scatter(cubes, dt); });
 }
 
 const CELL = 0.36, MAX_LEN = 44;
@@ -342,7 +467,7 @@ async function start() {
     if (canvas.width === w && canvas.height === h && layers.length) return;
     canvas.width = w; canvas.height = h; aspect = w / h;
     layers.forEach((l) => l.free());
-    layers = [layer(w, h), layer(w / 4, h / 4), layer(w / 4, h / 4), layer(w / 16, h / 16), layer(w / 16, h / 16)];
+    layers = [layer(w, h, true), layer(w / 4, h / 4), layer(w / 4, h / 4), layer(w / 16, h / 16), layer(w / 16, h / 16)];
   }
   const run = (use, from, to, x, y) => {
     gl.bindFramebuffer(gl.FRAMEBUFFER, to.fbo); gl.viewport(0, 0, to.w, to.h); bind(0, from.tex);
@@ -366,7 +491,7 @@ async function start() {
       drops[i * 8 + 2] += fall[i] * dt * s.speed / 100;
       if (drops[i * 8 + 2] > rows(i)) respawn(i);
     }
-    while (cubes.length > s.cubes) gl.deleteTexture(cubes.pop().table.id);
+    while (cubes.length > s.cubes) { const old = cubes.pop(); gl.deleteTexture(old.table.id); gl.deleteTexture(old.places.id); }
     while (cubes.length < s.cubes) cubes.push(new Cube(0));
     cubes.forEach((c, i) => c.step(dt, i, bursts !== seen));
     collide(cubes, dt);
@@ -380,13 +505,17 @@ async function start() {
     const a = s.angle * Math.PI / 180, flow = [Math.sin(a), -Math.cos(a)], [full, a1, a2, b1, b2] = layers;
     gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
     gl.bindFramebuffer(gl.FRAMEBUFFER, full.fbo); gl.viewport(0, 0, full.w, full.h);
-    gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
-    bind(2, atlas); bind(1, columns.id); bind(0, letters.id);
+    gl.clearColor(0, 0, 0, 1); gl.enable(gl.DEPTH_TEST); gl.depthMask(true);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    bind(2, atlas); bind(1, null); bind(0, null);
+    cube({ ...shared, glyphs: 0, parts: 1, glyphSize: GLYPH });
+    cubes.forEach((c) => c.drawBox(cube));
+    gl.depthMask(false);
+    bind(1, columns.id); bind(0, letters.id);
     rain({ ...shared, letters: 0, columns: 1, textLen, maxLen: MAX_LEN, waves, flowDir: flow, lane: [-flow[1], flow[0]], cellH: CELL, rowStep: rowStep(), halfRun, tilt: 0, rainGain: 1, lead: linear(0xe0ffed) });
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, fall.length * MAX_LEN);
-    cube({ ...shared, glyphs: 0, glyphSize: GLYPH });
     cubes.forEach((c) => c.draw(cube));
-    gl.disable(gl.BLEND);
+    gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST);
     run(down, full, a1, 1 / full.w, 1 / full.h);
     run(blur, a1, a2, 1 / a1.w, 0); run(blur, a2, a1, 0, 1 / a1.h);
     run(down, a1, b1, 1 / a1.w, 1 / a1.h);

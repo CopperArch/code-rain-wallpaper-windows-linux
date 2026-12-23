@@ -53,7 +53,7 @@ uniform sampler2D glyphs, parts; // parts: after the blast, where each one is an
 uniform vec3 center, axis;
 uniform float age, explodeAt, lifeEnd, angle, size, power, build, fade, cover;
 uniform vec2 glyphSize;
-uniform int flash; // 0: the code, 1: the flash, 2: the block inside, drawn first and unseen, that hides what is behind
+uniform int flash; // 0: the code, 1: the flash, 2: the block inside, drawn first and unseen, that dims what is behind like tinted glass
 const vec3 FR[6] = vec3[6](vec3(1,0,0), vec3(-1,0,0), vec3(0,0,1), vec3(0,0,-1), vec3(1,0,0), vec3(1,0,0));
 const vec3 FU[6] = vec3[6](vec3(0,1,0), vec3(0,1,0), vec3(0,1,0), vec3(0,1,0), vec3(0,0,1), vec3(0,0,-1));
 void main() {
@@ -113,14 +113,15 @@ void main() {
     gl_Position = project(w); uv = glyphUV(int(g0.w), q); col = c * bright; kind = 0;
 }
 //# ink
-uniform sampler2D atlas;
+uniform sampler2D atlas, blocks; // blocks: how far away the nearest cube is
 in vec2 uv;
 in vec3 col;
 flat in int kind;
 out vec4 color;
 void main() {
     float r = clamp(1.0 - length(uv), 0.0, 1.0);
-    color = vec4(col * (kind == 1 ? r * r * r : texture(atlas, uv).r), 1.0);
+    float seen = gl_FragCoord.z > texelFetch(blocks, ivec2(gl_FragCoord.xy), 0).r ? 0.7 : 1.0;
+    color = vec4(col * seen * (kind == 1 ? r * r * r : texture(atlas, uv).r), 1.0);
 }
 //# full
 out vec2 uv;

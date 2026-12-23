@@ -9,7 +9,7 @@
     <AssemblyName>CodeRain</AssemblyName>
     <RootNamespace>CodeRain</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <NoWarn>$(NoWarn);WFO0003;WFAC010</NoWarn>
+    <NoWarn>$(NoWarn);WFO0003;WFAC010;WFO5001</NoWarn>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
   <ItemGroup>

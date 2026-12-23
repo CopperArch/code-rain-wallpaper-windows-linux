@@ -1,0 +1,1003 @@
+#!/usr/bin/env python3
+"""Code Rain: a live wallpaper for Linux desktops.
+
+    coderain              start the wallpaper (or open its settings if it is running)
+    coderain --settings   start it and open the settings
+    coderain --explode    blow up the cubes
+    coderain --quit       stop it
+"""
+import copy, glob, json, math, os, random, re, shutil, sys
+
+desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
+if "GDK_BACKEND" not in os.environ:
+    # GNOME has no wallpaper layer for programs, but honours the X11 "desktop" window type through XWayland.
+    native = os.environ.get("WAYLAND_DISPLAY") and "GNOME" not in desktop
+    os.environ["GDK_BACKEND"] = "wayland" if native else "x11"
+WAYLAND = os.environ["GDK_BACKEND"] == "wayland"
+os.environ.setdefault("PYOPENGL_PLATFORM", "egl" if WAYLAND else "glx")
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gio, GLib, Gtk
+
+
+def use_x11():
+    """Start again through XWayland when the desktop has no wallpaper layer."""
+    os.environ.update(GDK_BACKEND="x11", PYOPENGL_PLATFORM="glx")
+    os.execv(sys.executable, [sys.executable] + sys.argv)
+
+
+LayerShell = None
+if WAYLAND:
+    try:
+        gi.require_version("GtkLayerShell", "0.1")
+        from gi.repository import GtkLayerShell as LayerShell
+        if not LayerShell.is_supported():
+            use_x11()
+    except (ImportError, ValueError):
+        use_x11()
+
+import cairo
+import numpy as np
+import OpenGL
+OpenGL.ERROR_CHECKING = False
+OpenGL.ERROR_LOGGING = False
+from OpenGL import GL
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+CONFIG = os.path.join(GLib.get_user_config_dir(), "coderain", "settings.json")
+AUTOSTART = os.path.join(GLib.get_user_config_dir(), "autostart", "coderain.desktop")
+
+# ---------------------------------------------------------------- settings
+
+ORIGINAL, CUSTOM = "Original mix", "My own colours"
+KINDS = ["Keywords", "Types", "Functions", "Text", "Numbers", "Names", "Symbols"]
+SCHEMES = {
+    ORIGINAL: [
+        [0xFF4FA3, 0x3DE8FF, 0xFFE14D, 0xFF9D4D, 0xB48CFF, 0x7DFFB0, 0x5FB8A0],
+        [0x4D9DFF, 0x4DFFD2, 0xF6FF7A, 0xFF8A5C, 0xC8FF6B, 0x9ADCFF, 0x6C93C7],
+        [0x35FF6B, 0xB6FF3D, 0x3DFFE0, 0xFFD23D, 0xFF6BD6, 0x59E88A, 0x3FA868],
+        [0xB26BFF, 0xFF6BB5, 0x5CD6FF, 0x9CFF6B, 0xFFB03D, 0xD9B8FF, 0x8A78C9],
+        [0xFF7A3D, 0xFFD54D, 0xFF5C7A, 0x6BFFB8, 0x5CC8FF, 0xFFC79A, 0xC08A5A]],
+    "Matrix green": [[0x35FF6B, 0x7DFF9A, 0xB6FF8C, 0x1FE05A, 0x59FF59, 0x2BD964, 0x1E9E48]],
+    "Ice blue": [[0x4D9DFF, 0x7DE3FF, 0xC8F4FF, 0x5CC8FF, 0x9ADCFF, 0x6CB6FF, 0x4673A8]],
+    "Fire": [[0xFF4A1C, 0xFFB03D, 0xFFE14D, 0xFF7A3D, 0xFF2E4D, 0xFF9D4D, 0xA8502A]],
+    "Neon": [[0xFF2EC4, 0x2EF2FF, 0xB45CFF, 0xFF5CE1, 0x5C8CFF, 0x5CFFF0, 0x7A4DC9]],
+    "Gold": [[0xFFD23D, 0xFFE68C, 0xFFF3C4, 0xE8A82E, 0xFFC44D, 0xF2CF7A, 0x9C7A32]],
+    "Purple": [[0xB26BFF, 0xD9B8FF, 0xFF8CF2, 0x8C5CFF, 0xE07DFF, 0xC49AFF, 0x6E4FA8]],
+    "White": [[0xFFFFFF, 0xDDE6F0, 0xFFFFFF, 0xC4D0DC, 0xEEF3F8, 0xD0DAE4, 0x7E8A96]],
+}
+DEFAULTS = dict(
+    Rain=True, RainAngle=0, RainTurn=0, RainBothWays=False, TiltLetters=False, RainSpeed=100, RainAmount=100, RainLength=100, RainBright=100, TextSize=100,
+    CubeCount=3, CubeSize=100, CubeSpin=100, CubeMove="Still", CubeSpeed=100, CubeRange=80, BuildTime=10, Explode=True, ExplodeAfter=24, ExplodePower=100, FloatTime=38,
+    ViewMove="Drift", ViewSpeed=100, ViewAmount=25,
+    Scheme=ORIGINAL, Custom=SCHEMES["Matrix green"][0], LeadColour=0xE0FFED, Background=0x0E131A, ColourCycle=0, Brightness=100, Glow=100, Vignette=100,
+    Speed=100, Fps=30, Detail=100, SaveBattery=True, Paused=False)
+CUBE_MOVES = [("Stay in place", "Still"), ("Bounce around the screen", "Bounce"), ("Go round in a circle", "Circle"), ("Figure of eight", "FigureEight"),
+              ("Side to side", "SideToSide"), ("Up and down", "UpDown"), ("Wander", "Wander")]
+VIEW_MOVES = [("Keep still", "Still"), ("Gentle drift", "Drift"), ("Move in a circle", "Circle"), ("Side to side", "SideToSide"), ("Up and down", "UpDown"),
+              ("Figure of eight", "FigureEight"), ("Spin right round", "Spin"), ("Rock like a boat", "Sway"), ("Zoom in and out", "Zoom")]
+SPEEDS = [("Smoothest (60 frames a second)", 60), ("Balanced (30)", 30), ("Lightest on the PC (15)", 15)]
+DETAIL = [("Full", 100), ("Medium, less graphics work", 75), ("Low, least graphics work", 50)]
+# label, setting, unit, smallest, largest, step
+RAIN = [("Exact direction", "RainAngle", "°", 0, 359, 1), ("Keep turning direction", "RainTurn", "°/s", -45, 45, 1), ("Speed", "RainSpeed", "%", 0, 500, 5),
+        ("Amount", "RainAmount", "%", 5, 250, 5), ("Trail length", "RainLength", "%", 30, 200, 5), ("Letter size", "TextSize", "%", 50, 300, 5), ("Brightness", "RainBright", "%", 10, 300, 5)]
+CUBES = [("Number of cubes", "CubeCount", "", 0, 6, 1), ("Size", "CubeSize", "%", 30, 200, 5), ("Spin speed", "CubeSpin", "%", 0, 800, 10),
+         ("Movement speed", "CubeSpeed", "%", 0, 800, 10), ("How far they travel", "CubeRange", "%", 0, 100, 5), ("Time to build", "BuildTime", " s", 1, 30, 1)]
+BLAST = [("Time until it explodes", "ExplodeAfter", " s", 3, 300, 1), ("Explosion power", "ExplodePower", "%", 10, 500, 10), ("Time pieces float", "FloatTime", " s", 3, 120, 1)]
+VIEW = [("Movement speed", "ViewSpeed", "%", 0, 800, 10), ("Movement size", "ViewAmount", "%", 0, 100, 1)]
+COLOUR = [("Colour changing speed", "ColourCycle", "°/s", 0, 180, 1), ("Brightness", "Brightness", "%", 10, 300, 5), ("Glow", "Glow", "%", 0, 400, 5), ("Dark edges", "Vignette", "%", 0, 200, 5)]
+GENERAL = [("Speed of everything", "Speed", "%", 10, 400, 5)]
+PRESETS = {
+    "Original": {},
+    "Calm": dict(RainSpeed=35, RainAmount=60, CubeCount=1, CubeSpin=50, ExplodeAfter=90, ExplodePower=50, Scheme="Ice blue", ViewAmount=40),
+    "Storm": dict(RainAngle=25, RainSpeed=300, RainAmount=180, CubeMove="Bounce", CubeSpeed=300, CubeSpin=300, BuildTime=4, ExplodeAfter=10, ExplodePower=250, FloatTime=12, Glow=150),
+    "Classic green": dict(Scheme="Matrix green", CubeCount=0, RainAmount=160, Background=0),
+    "Bouncing cubes": dict(CubeCount=5, CubeSize=60, CubeMove="Bounce", CubeSpeed=250, CubeRange=100, Explode=False, RainBright=60),
+    "Merry-go-round": dict(ViewMove="Circle", ViewAmount=50, CubeCount=4, CubeSize=70, CubeMove="Circle", ExplodeAfter=60, Scheme="Neon"),
+    "Hyperspace": dict(RainAngle=90, RainSpeed=400, RainLength=200, RainBothWays=True, ViewMove="Spin", ColourCycle=20),
+    "Party": dict(ColourCycle=90, CubeCount=6, CubeSize=70, CubeMove="Wander", CubeSpeed=250, BuildTime=4, ExplodeAfter=9, FloatTime=12, ExplodePower=200, RainTurn=10, Glow=180),
+}
+PC_WIDE = ("Fps", "SaveBattery", "Paused")
+KEPT = (*PC_WIDE, "Detail")  # left alone when a ready-made look is chosen
+
+
+def tidy(raw):
+    """Fill gaps, drop unknown names and pull numbers back into range."""
+    s = copy.deepcopy(DEFAULTS)
+    if isinstance(raw, dict):
+        s.update({k: v for k, v in raw.items() if k in DEFAULTS and (type(v) is type(DEFAULTS[k]) or type(v) is float and type(DEFAULTS[k]) is int)})
+    for _, key, _, low, high, _ in RAIN + CUBES + BLAST + VIEW + COLOUR + GENERAL:
+        s[key] = int(min(max(s[key], low), high))
+    for key, allowed in (("CubeMove", [v for _, v in CUBE_MOVES]), ("ViewMove", [v for _, v in VIEW_MOVES]), ("Scheme", [*SCHEMES, CUSTOM]), ("Fps", [15, 30, 60]), ("Detail", [50, 75, 100])):
+        if s[key] not in allowed:
+            s[key] = DEFAULTS[key]
+    if len(s["Custom"]) != 7 or not all(type(c) is int for c in s["Custom"]):
+        s["Custom"] = DEFAULTS["Custom"]
+    s["Paused"] = False
+    return s
+
+
+class Store:
+    """The shared settings plus those of displays that have their own. Dictionaries are replaced, never altered."""
+
+    def __init__(self):
+        self.all, self.displays, self.bursts, self.pending = tidy({}), {}, 0, 0
+        try:
+            with open(CONFIG, encoding="utf-8") as f:
+                raw = json.load(f)
+            self.all = tidy(raw.get("All"))
+            self.displays = {k: tidy(v) for k, v in (raw.get("Displays") or {}).items()}
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def of(self, display):
+        return self.displays.get(display, self.all)
+
+    def change(self, display, **new):
+        if not display or any(k in PC_WIDE for k in new):
+            self.all = {**self.all, **new}
+            self.displays = {k: {**v, **new} for k, v in self.displays.items()}
+        else:
+            self.displays = {**self.displays, display: {**self.of(display), **new}}
+        self.save_soon()
+
+    def replace(self, display, look):
+        old = self.of(display)
+        new = {**copy.deepcopy(DEFAULTS), "Custom": old["Custom"], **look, **{k: old[k] for k in KEPT}}
+        if display:
+            self.displays = {**self.displays, display: new}
+        else:
+            self.all, self.displays = new, {}
+        self.save_soon()
+
+    def forget(self, display):
+        self.displays = {k: v for k, v in self.displays.items() if k != display}
+        self.save_soon()
+
+    def save_soon(self):
+        if self.pending:
+            GLib.source_remove(self.pending)
+        self.pending = GLib.timeout_add(400, self.save)
+
+    def save(self):
+        self.pending = 0
+        try:
+            os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+            with open(CONFIG + ".tmp", "w", encoding="utf-8") as f:
+                json.dump({"All": self.all, "Displays": self.displays}, f, indent=2)
+            os.replace(CONFIG + ".tmp", CONFIG)
+        except OSError as e:
+            print("Could not save settings:", e, file=sys.stderr)
+        return False
+
+
+# ---------------------------------------------------------------- code to show
+
+WORDS = set((
+    "abstract as async await bool break byte case catch chan char class const continue def default defer delete do double elif else enum except export extends "
+    "false finally float for foreach from func function get go if impl import in int interface internal is lambda let long loop lock match mut namespace new nil "
+    "none not null or out override package private protected public pub range readonly record ref return sealed select self set static string struct super switch "
+    "this throw true try type uint union unsafe use using var void while with yield where and vec2 vec3 vec4 uniform fn group by order having join left on insert "
+    "into values update create index limit recursive all desc interval over").split())
+TOKEN = re.compile(r'"(?:\\.|[^"\\])*"?|`[^`]*`?|\'[^\']*\'|\d[\w.]*|[^\W\d]\w*|.')
+
+
+class Code:
+    """Real source files (its own included), cut into cells of character, kind and word number."""
+
+    def __init__(self):
+        folders = [os.path.join(HERE, "code"), os.path.join(HERE, "..", "src", "code"), HERE]
+        files = [f for d in folders for f in sorted(glob.glob(os.path.join(d, "*"))) if f.endswith((".py", ".rs", ".js", ".sql", ".go", ".glsl"))]
+        self.sources = [s for s in map(self.read, files) if len(s[0])]
+
+    @staticmethod
+    def read(path):
+        comment = {".py": "#", ".sql": "--"}.get(os.path.splitext(path)[1], "//")
+        cells, token = [], 0
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in map(str.strip, f):
+                if not line or line.startswith(comment):
+                    continue
+                for m in TOKEN.finditer(line):
+                    word, after = m[0], line[m.end():m.end() + 1]
+                    c = word[0]
+                    kind = (3 if c in "\"`'" and len(word) > 1 else 4 if c.isdigit() else 6 if not (c.isalpha() or c == "_")
+                            else 0 if word.lower() in WORDS else 2 if after == "(" else 1 if c.isupper() else 5)
+                    for i, ch in enumerate(word):
+                        cells.append(((ord(ch) if " " <= ch <= "~" else 32) | kind << 8, token + i // 14))
+                    token += 1 + len(word) // 14
+                cells.append((32, token))
+                token += 1
+        table = np.array(cells or np.empty((0, 2)), dtype=np.int64).reshape(-1, 2)
+        return table[:, 0], table[:, 1]
+
+    def take(self, count):
+        packed, token = random.choice(self.sources)
+        where = np.arange(count) + random.randrange(len(packed))
+        return packed.take(where, mode="wrap") | random.randrange(5) << 16, token.take(where, mode="wrap")
+
+
+# ---------------------------------------------------------------- drawing
+
+FOV = 2.4142  # 1 / tan(45 / 2)
+LAYERS = [(17.0, 0.75), (23.0, 0.5), (31.0, 0.32)]
+ROWS, COLS, HALF, MAX_CUBES = 18, 32, 2.15, 6
+GLYPH = (2 * HALF / COLS, 2 * HALF / ROWS)
+FACE_R = np.array([(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (1, 0, 0), (1, 0, 0)], float)
+FACE_U = np.array([(0, 1, 0), (0, 1, 0), (0, 1, 0), (0, 1, 0), (0, 0, 1), (0, 0, -1)], float)
+
+
+def linear(rgb, turn=0):
+    r, g, b = (rgb >> 16 & 255) / 255, (rgb >> 8 & 255) / 255, (rgb & 255) / 255
+    if turn:
+        high, low = max(r, g, b), min(r, g, b)
+        span = high - low
+        if span:
+            hue = (g - b) / span if high == r else 2 + (b - r) / span if high == g else 4 + (r - g) / span
+            r, g, b = (high - span * min(max(min((n + hue + turn / 60) % 6, 4 - (n + hue + turn / 60) % 6), 0), 1) for n in (5, 3, 1))
+    return r ** 2.2, g ** 2.2, b ** 2.2
+
+
+def undo_exposure(v):
+    return -math.log(1 - min(v, 0.98)) / 1.5
+
+
+class Program:
+    def __init__(self, vertex, fragment):
+        self.id = GL.glCreateProgram()
+        for kind, text in ((GL.GL_VERTEX_SHADER, vertex), (GL.GL_FRAGMENT_SHADER, fragment)):
+            shader = GL.glCreateShader(kind)
+            GL.glShaderSource(shader, "#version 330 core\n" + text)
+            GL.glCompileShader(shader)
+            if not GL.glGetShaderiv(shader, GL.GL_COMPILE_STATUS):
+                raise RuntimeError(GL.glGetShaderInfoLog(shader).decode())
+            GL.glAttachShader(self.id, shader)
+        GL.glLinkProgram(self.id)
+        if not GL.glGetProgramiv(self.id, GL.GL_LINK_STATUS):
+            raise RuntimeError(GL.glGetProgramInfoLog(self.id).decode())
+        self.places = {}
+
+    def use(self, **values):
+        GL.glUseProgram(self.id)
+        for name, v in values.items():
+            if name not in self.places:
+                self.places[name] = GL.glGetUniformLocation(self.id, name)
+            at = self.places[name]
+            if at < 0:
+                continue
+            if isinstance(v, int):
+                GL.glUniform1i(at, v)
+            elif isinstance(v, float):
+                GL.glUniform1f(at, v)
+            elif isinstance(v, np.ndarray):
+                GL.glUniform4fv(at, len(v), v)
+            elif len(v) == 2:
+                GL.glUniform2f(at, *v)
+            else:
+                GL.glUniform3f(at, *v)
+
+
+def texture(filter_, wrap=GL.GL_CLAMP_TO_EDGE):
+    t = GL.glGenTextures(1)
+    GL.glBindTexture(GL.GL_TEXTURE_2D, t)
+    GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, filter_)
+    GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_NEAREST if filter_ == GL.GL_NEAREST else GL.GL_LINEAR)
+    GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, wrap)
+    GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, wrap)
+    return t
+
+
+class Table:
+    """An array the shaders can read: four numbers per texel, 1024 texels per row."""
+
+    def __init__(self):
+        self.id, self.rows = texture(GL.GL_NEAREST), 0
+
+    def fill(self, data):
+        rows = max(1, -(-len(data) // 1024))
+        if len(data) != rows * 1024:
+            full = np.zeros((rows * 1024, 4), np.float32)
+            full[:len(data)] = data
+            data = full
+        GL.glBindTexture(GL.GL_TEXTURE_2D, self.id)
+        if rows != self.rows:
+            GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA32F, 1024, rows, 0, GL.GL_RGBA, GL.GL_FLOAT, data)
+            self.rows = rows
+        else:
+            GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, 1024, rows, GL.GL_RGBA, GL.GL_FLOAT, data)
+
+    def free(self):
+        GL.glDeleteTextures([self.id])
+
+
+class Layer:
+    """A picture to draw into and read back."""
+
+    def __init__(self, w, h):
+        self.w, self.h = max(1, w), max(1, h)
+        self.tex = texture(GL.GL_LINEAR)
+        GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_R11F_G11F_B10F, self.w, self.h, 0, GL.GL_RGB, GL.GL_FLOAT, None)
+        self.fbo = GL.glGenFramebuffers(1)
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self.fbo)
+        GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, self.tex, 0)
+
+    def free(self):
+        GL.glDeleteFramebuffers(1, [self.fbo])
+        GL.glDeleteTextures([self.tex])
+
+
+def bind(unit, tex):
+    GL.glActiveTexture(GL.GL_TEXTURE0 + unit)
+    GL.glBindTexture(GL.GL_TEXTURE_2D, tex)
+
+
+class Cube:
+    """Assembles, turns, travels, explodes, drifts away, then is reborn with new code."""
+
+    def __init__(self, code, age):
+        self.code, self.age, self.table, self.travel, self.roam = code, age, Table(), 0.0, [0.0, 0.0]
+        self.reset()
+
+    def reset(self):
+        r = random.uniform
+        self.offset, self.z = (r(-0.7, 0.7), r(-1.3, 1.3)), r(15, 18.5)
+        axis = np.array((r(-0.6, 0.6), random.choice((-1, 1)), r(-0.35, 0.35)))
+        self.axis = tuple(map(float, axis / np.linalg.norm(axis)))
+        self.omega, self.angle, self.exploded, self.placed, self.blast = r(0.2, 0.32), 0.0, False, False, 0.0
+        self.x = self.y = self.vx = self.vy = 0.0
+        way = r(0.5, 1.0)
+        self.heading = [math.cos(way) * random.choice((-1, 1)), math.sin(way) * random.choice((-1, 1))]
+
+        row, col = np.divmod(np.arange(ROWS * COLS), COLS)
+        parts = []
+        for face in range(6):
+            packed, token = self.code.take(ROWS * COLS)
+            # each word is one rigid fragment, so it stays readable as it floats away
+            word = np.cumsum((col == 0) | (token != np.roll(token, 1))) - 1
+            middle = np.bincount(word, col) / np.bincount(word)
+            normal = np.cross(FACE_U[face], FACE_R[face]) * HALF
+
+            def place(c):
+                return normal + FACE_R[face] * ((c + 0.5) * GLYPH[0] - HALF)[:, None] + FACE_U[face] * (HALF - (row + 0.5) * GLYPH[1])[:, None]
+            glyph = np.column_stack((place(col), packed, place(middle[word]), np.full(len(col), face), np.random.rand(len(middle), 4)[word]))
+            parts.append(glyph[(packed & 255) != 32])
+        data = np.concatenate(parts).astype(np.float32)
+        self.count = len(data)
+        self.table.fill(data.reshape(-1, 4))
+
+    @staticmethod
+    def build(s):
+        return min(s["BuildTime"], s["ExplodeAfter"] * 0.8) if s["Explode"] else float(s["BuildTime"])
+
+    def step(self, dt, s, burst, slot, aspect):
+        self.age += dt
+        if self.age < 0:
+            return
+        if self.exploded:
+            # the pieces keep the cube's momentum for a while
+            self.x += self.vx * dt
+            self.y += self.vy * dt
+            slow = math.exp(-dt * 0.5)
+            self.vx *= slow
+            self.vy *= slow
+            if self.age > self.blast + s["FloatTime"]:
+                self.age = 0.0
+                self.reset()
+            return
+        self.angle += self.omega * s["CubeSpin"] / 100 * dt
+        self.move(dt, s, slot, aspect)
+        if (s["Explode"] and self.age >= s["ExplodeAfter"]) or (burst and self.age >= self.build(s)):
+            self.exploded, self.blast = True, self.age
+
+    def move(self, dt, s, slot, aspect):
+        speed, room, total, how = s["CubeSpeed"] / 100, 2.7 * s["CubeSize"] / 100, max(1, s["CubeCount"]), s["CubeMove"]
+        home = ((slot + 0.5) / total * 2 - 1) * 3.5 * aspect + self.offset[0], self.offset[1]
+        rx, ry = (max(0.0, v - room) * s["CubeRange"] / 100 for v in (self.z / FOV * aspect, self.z / FOV))
+        self.travel += dt * speed * 0.25
+        a, sin, cos = self.travel + slot * math.tau / total, math.sin, math.cos
+        if how == "Bounce":
+            for i, reach in enumerate((rx, ry)):
+                self.roam[i] += self.heading[i] * speed * 1.2 * dt
+                if abs(self.roam[i]) > reach:
+                    self.heading[i] = -math.copysign(self.heading[i], self.roam[i])
+                    self.roam[i] = math.copysign(reach, self.roam[i])
+            tx, ty = self.roam
+        elif how == "Circle":
+            tx, ty = cos(a) * rx, sin(a) * ry
+        elif how == "FigureEight":
+            tx, ty = sin(a) * rx, sin(2 * a) * ry
+        elif how == "SideToSide":
+            tx, ty = sin(a) * rx, home[1]
+        elif how == "UpDown":
+            tx, ty = home[0], sin(a) * ry
+        elif how == "Wander":
+            tx, ty = (sin(a * 0.9) * 0.6 + sin(a * 1.7 + slot * 2) * 0.4) * rx, (cos(a * 1.3) * 0.6 + sin(a * 0.7 + slot) * 0.4) * ry
+        else:
+            tx, ty = home
+        if not self.placed:
+            self.x, self.y = home if how == "Bounce" else (tx, ty)
+            self.placed = True
+        # easing towards the target keeps changes of style smooth
+        k = 1 - math.exp(-dt * 4)
+        dx, dy = (tx - self.x) * k, (ty - self.y) * k
+        self.x, self.y = self.x + dx, self.y + dy
+        if how != "Bounce":
+            self.roam = [self.x, self.y]
+        if dt > 0:
+            self.vx, self.vy = dx / dt, dy / dt
+
+    def wave(self, s):
+        """Expanding ring that brightens the rain: place, radius, strength."""
+        if not self.exploded:
+            return 0, 0, 0, 0
+        t = self.age - self.blast
+        return self.x / self.z * 14, self.y / self.z * 14, t * 3.5, math.exp(-t * 0.6) * min(2, s["ExplodePower"] / 100)
+
+    def draw(self, program, s):
+        if self.age < 0:
+            return
+        blast = self.blast if self.exploded else float(s["ExplodeAfter"]) if s["Explode"] else self.age + 1000
+        bind(0, self.table.id)
+        program.use(center=(self.x, self.y, self.z), axis=self.axis, age=float(self.age), omega=self.omega * s["CubeSpin"] / 100, explodeAt=float(blast),
+                    lifeEnd=float(blast + s["FloatTime"]), angle=float(self.angle), size=s["CubeSize"] / 100, power=s["ExplodePower"] / 100,
+                    build=float(self.build(s)), fade=float(min(7, s["FloatTime"] * 0.4)), flash=1)
+        GL.glDrawArraysInstanced(GL.GL_TRIANGLE_STRIP, 0, 4, 1)
+        program.use(flash=0)
+        GL.glDrawArraysInstanced(GL.GL_TRIANGLE_STRIP, 0, 4, self.count)
+
+
+class Scene:
+    """The whole picture for one screen."""
+
+    def __init__(self, store, display, code):
+        self.store, self.display, self.code = store, display, code
+        with open(os.path.join(HERE, "scene.glsl"), encoding="utf-8") as f:
+            part = dict(re.findall(r"^//# (\w+)\n(.*?)(?=^//# |\Z)", f.read(), re.M | re.S))
+        self.rain = Program(part["common"] + part["glyph"] + part["rain"], part["ink"])
+        self.cube = Program(part["common"] + part["glyph"] + part["cube"], part["ink"])
+        self.down, self.blur, self.final = (Program(part["full"], part[n]) for n in ("down", "blur", "final"))
+        self.vao = GL.glGenVertexArrays(1)
+        self.atlas = self.draw_atlas()
+        text = np.concatenate([code.take(180)[0] for _ in range(160)])
+        text = text[(text & 255) != 32]
+        self.text_len = len(text)
+        self.letters, self.columns = Table(), Table()
+        self.letters.fill(np.column_stack((text, text, text, text)).astype(np.float32))
+        self.size, self.layers, self.cubes = None, [], None
+        self.seed = random.randrange(1 << 30)
+        self.layout = None
+        self.settings, self.bursts = store.of(display), store.bursts
+        self.time = self.turned = self.phase = self.hue = 0.0
+        self.now, self.jump = self.view(self.settings), np.zeros(4)
+
+    @staticmethod
+    def draw_atlas():
+        cw, ch = 72, 128
+        pic = cairo.ImageSurface(cairo.FORMAT_A8, cw * 16, ch * 6)
+        c = cairo.Context(pic)
+        c.select_font_face("monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        c.set_font_size(104)
+        up, down, _, wide, _ = c.font_extents()
+        c.set_font_size(104 * min(1, 70 / wide, 124 / (up + down)))
+        up, down, _, wide, _ = c.font_extents()
+        for i in range(1, 95):
+            letter = chr(32 + i)
+            c.move_to(i % 16 * cw + (cw - c.text_extents(letter).x_advance) / 2, i // 16 * ch + (ch + up - down) / 2)
+            c.show_text(letter)
+        pic.flush()
+        data = np.frombuffer(pic.get_data(), np.uint8).reshape(ch * 6, pic.get_stride())
+        t = texture(GL.GL_LINEAR_MIPMAP_LINEAR)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAX_LEVEL, 4)
+        GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
+        GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_R8, cw * 16, ch * 6, 0, GL.GL_RED, GL.GL_UNSIGNED_BYTE, data[:, :cw * 16].copy())
+        GL.glGenerateMipmap(GL.GL_TEXTURE_2D)
+        return t
+
+    def resize(self, w, h):
+        self.size, self.aspect, self.layout = (w, h, self.settings["Detail"]), w / h, None
+        for layer in self.layers:
+            layer.free()
+        w, h = w * self.settings["Detail"] // 100, h * self.settings["Detail"] // 100  # drawn at this size, scaled up at the end
+        self.layers = [Layer(w, h)] + [Layer(w // n, h // n) for n in (4, 4, 16, 16)]
+        if self.cubes is None:
+            # spread the cubes through the cycle so their explosions take turns
+            s, self.cubes = self.settings, []
+            cycle, phase = s["ExplodeAfter"] + s["FloatTime"], random.random() * min(6, s["ExplodeAfter"] / 4)
+            for i in range(s["CubeCount"]):
+                age = i * min(cycle / s["CubeCount"], 25) if s["Explode"] else -i * 2
+                if s["Explode"] and age > s["ExplodeAfter"]:
+                    age -= cycle
+                self.cubes.append(Cube(self.code, age - phase))
+
+    @staticmethod
+    def shift(s):
+        """Furthest the view slides sideways, in world units."""
+        return 0 if s["ViewMove"] in ("Still", "Spin", "Sway", "Zoom") else s["ViewAmount"] / 25 * (0.7 if s["ViewMove"] == "Drift" else 1)
+
+    def view(self, s):
+        """Slide x and y, turn in radians, zoom."""
+        p, size, how, sin = self.phase, self.shift(s), s["ViewMove"], math.sin
+        a = p * 0.4
+        return np.array({
+            "Drift": (sin(p * 0.07) * size, sin(p * 0.053) * size * 0.57, 0, 1),
+            "Circle": (math.cos(a) * size, sin(a) * size, 0, 1),
+            "SideToSide": (sin(a) * size, 0, 0, 1),
+            "UpDown": (0, sin(a) * size, 0, 1),
+            "FigureEight": (sin(a) * size, sin(2 * a) * size * 0.6, 0, 1),
+            "Spin": (0, 0, p * 0.1, 1),
+            "Sway": (0, 0, sin(a) * s["ViewAmount"] / 100 * 0.8, 1),
+            "Zoom": (0, 0, 0, 1 + (1 - math.cos(a)) * s["ViewAmount"] / 100),
+        }.get(how, (0, 0, 0, 1)), float)
+
+    def row_step(self, s):
+        a = math.radians(s["RainAngle"] + self.turned)
+        return self.cell * (0.88 * abs(math.cos(a)) + 0.6 * abs(math.sin(a)))
+
+    def lay_rain(self, s):
+        """Fill the view with lanes of rain, wide enough for its direction and for how far the view moves."""
+        key = tuple(s[k] for k in ("RainAngle", "RainAmount", "RainLength", "TextSize", "RainBothWays", "ViewMove", "ViewAmount")) + (s["RainTurn"] != 0,)
+        if key == self.layout:
+            return
+        self.layout = key
+        r = np.random.default_rng(self.seed)  # same pattern each time, so dragging a slider does not flicker
+        self.cell, self.max_len = 0.36 * s["TextSize"] / 100, max(4, int(44 * s["RainLength"] / 100))
+        shift, a, near = 0.4 + self.shift(s), math.radians(s["RainAngle"]), LAYERS[0][0]
+        cos, sin = abs(math.cos(a)), abs(math.sin(a))
+        wide, tall = self.aspect / FOV + shift / near, 1 / FOV + shift / near
+        across, self.half_run = cos * wide + sin * tall, sin * wide + cos * tall
+        if s["RainTurn"] or s["ViewMove"] in ("Spin", "Sway"):
+            across = self.half_run = math.hypot(wide, tall)
+        drops = 0.62 * s["RainAmount"] / 100 * self.half_run / tall  # longer runs need more drops to look equally full
+        parts = []
+        for z, gain in LAYERS:
+            x = np.arange(-across * z, across * z, self.cell * 0.95)
+            x = np.repeat(x, int(drops) + (r.random(len(x)) < drops % 1))
+            c = np.zeros((len(x), 8), np.float32)  # x z head len text gain way -
+            c[:, 0], c[:, 1], c[:, 5] = x, z, gain
+            c[:, 6] = np.where(r.random(len(x)) < 0.5, -1, 1) if s["RainBothWays"] else 1
+            parts.append(c)
+        self.drops = np.concatenate(parts)
+        n = len(self.drops)
+        self.fall = np.zeros(n, np.float32)
+        self.respawn(np.arange(n), r)
+        self.drops[:, 2] = r.random(n) * (2 * self.half_run * self.drops[:, 1] / self.row_step(s) + self.drops[:, 3])
+
+    def respawn(self, which, r=np.random.default_rng()):
+        n, d = len(which), self.drops
+        d[which, 2] = -25 * r.random(n)
+        d[which, 3] = np.maximum(3, (12 + 31 * r.random(n)) * self.max_len / 44)
+        d[which, 4] = r.integers(self.text_len, size=n)
+        self.fall[which] = 3.5 + 7 * r.random(n)
+
+    def step(self, dt):
+        s = self.store.of(self.display)
+        dt *= s["Speed"] / 100
+        self.time += dt
+        self.hue = (self.hue + s["ColourCycle"] * dt) % 360 if s["ColourCycle"] else 0
+        self.turned = (self.turned + s["RainTurn"] * dt) % 360 if s["RainTurn"] else 0
+        self.phase += dt * s["ViewSpeed"] / 100
+        target = self.view(s)
+        if s is not self.settings:
+            self.jump = self.now - target  # leftover from a settings change, eased away
+            self.jump[2] = math.remainder(self.jump[2], math.tau)
+            self.settings = s
+        self.lay_rain(s)
+        self.jump *= math.exp(-dt * 3)
+        self.now = target + self.jump
+
+        d = self.drops
+        d[:, 2] += self.fall * (dt * s["RainSpeed"] / 100)
+        done = np.nonzero(d[:, 2] > 2 * self.half_run * d[:, 1] / self.row_step(s) + d[:, 3])[0]
+        if len(done):
+            self.respawn(done)
+
+        while len(self.cubes) > s["CubeCount"]:
+            self.cubes.pop().table.free()
+        while len(self.cubes) < s["CubeCount"]:
+            self.cubes.append(Cube(self.code, 0.0))
+        burst, self.bursts = self.bursts != self.store.bursts, self.store.bursts
+        for i, cube in enumerate(self.cubes):
+            cube.step(dt, s, burst, i, self.aspect)
+
+    def draw(self, w, h, dt):
+        output = GL.glGetIntegerv(GL.GL_FRAMEBUFFER_BINDING)
+        GL.glActiveTexture(GL.GL_TEXTURE0)
+        if self.size is None or self.size != (w, h, self.settings["Detail"]):
+            self.resize(w, h)
+        self.step(dt)
+        s = self.settings
+        self.columns.fill(self.drops.reshape(-1, 4))
+
+        themes = [s["Custom"]] if s["Scheme"] == CUSTOM else SCHEMES[s["Scheme"]]
+        palette = np.array([(*linear(c, self.hue), 1) for t in range(5) for c in themes[t % len(themes)]], np.float32)
+        waves = np.zeros((MAX_CUBES, 4), np.float32)
+        for i, cube in enumerate(self.cubes):
+            waves[i] = cube.wave(s)
+        x, y, roll, zoom = map(float, self.now)
+        shared = dict(scale=(FOV / self.aspect * zoom, FOV * zoom), cam=(x, y), roll=(math.cos(roll), math.sin(roll)), time=self.time % 600, palette=palette, atlas=2)
+        a = math.radians(s["RainAngle"] + self.turned)
+        flow = math.sin(a), -math.cos(a)
+
+        full, a1, a2, b1, b2 = self.layers
+        GL.glBindVertexArray(self.vao)
+        GL.glDisable(GL.GL_DEPTH_TEST)
+        GL.glDisable(GL.GL_CULL_FACE)
+        GL.glEnable(GL.GL_BLEND)
+        GL.glBlendFunc(GL.GL_ONE, GL.GL_ONE)
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, full.fbo)
+        GL.glViewport(0, 0, full.w, full.h)
+        GL.glClearColor(0, 0, 0, 1)
+        GL.glClear(GL.GL_COLOR_BUFFER_BIT)
+        bind(2, self.atlas)
+        if s["Rain"]:
+            bind(1, self.columns.id)
+            bind(0, self.letters.id)
+            self.rain.use(**shared, letters=0, columns=1, textLen=self.text_len, maxLen=self.max_len, waves=waves, flowDir=flow, lane=(-flow[1], flow[0]),
+                          cellH=self.cell, rowStep=self.row_step(s), halfRun=self.half_run, tilt=float(s["TiltLetters"]), rainGain=s["RainBright"] / 100,
+                          lead=linear(s["LeadColour"], self.hue))
+            GL.glDrawArraysInstanced(GL.GL_TRIANGLE_STRIP, 0, 4, len(self.drops) * self.max_len)
+        if self.cubes:
+            self.cube.use(**shared, glyphs=0, glyphSize=GLYPH)
+            for cube in self.cubes:
+                cube.draw(self.cube, s)
+
+        GL.glDisable(GL.GL_BLEND)
+        if s["Glow"]:
+            self.run(self.down, full, a1, 1 / full.w, 1 / full.h)
+            self.run(self.blur, a1, a2, 1 / a1.w, 0)
+            self.run(self.blur, a2, a1, 0, 1 / a1.h)
+            self.run(self.down, a1, b1, 1 / a1.w, 1 / a1.h)
+            for _ in range(2):
+                self.run(self.blur, b1, b2, 1 / b1.w, 0)
+                self.run(self.blur, b2, b1, 0, 1 / b1.h)
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, output)
+        GL.glViewport(0, 0, w, h)
+        for unit, layer in enumerate((full, a1, b1)):
+            bind(unit, layer.tex)
+        self.final.use(src=0, glowA=1, glowB=2, back=tuple(map(undo_exposure, linear(s["Background"]))), seed=(random.random() * 50, random.random() * 50),
+                       bright=s["Brightness"] / 100, glow=s["Glow"] / 100, edges=s["Vignette"] / 100)
+        GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
+        GL.glActiveTexture(GL.GL_TEXTURE0)
+
+    def run(self, program, source, target, sx, sy):
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, target.fbo)
+        GL.glViewport(0, 0, target.w, target.h)
+        bind(0, source.tex)
+        program.use(src=0, stepUV=(sx, sy))
+        GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
+
+
+# ---------------------------------------------------------------- windows
+
+def on_battery():
+    for path in glob.glob("/sys/class/power_supply/*/online"):
+        try:
+            with open(path) as f:
+                if f.read().strip() == "1":
+                    return False
+        except OSError:
+            pass
+    return bool(glob.glob("/sys/class/power_supply/BAT*"))
+
+
+class Wallpaper(Gtk.Window):
+    """One screen's wallpaper, kept beneath every other window and letting clicks through."""
+
+    def __init__(self, app, monitor, display):
+        super().__init__(title="Code Rain wallpaper", decorated=False, accept_focus=False, skip_taskbar_hint=True, skip_pager_hint=True)
+        self.app, self.display, self.scene, self.last = app, display, None, 0
+        box = monitor.get_geometry()
+        if LayerShell:
+            LayerShell.init_for_window(self)
+            LayerShell.set_monitor(self, monitor)
+            LayerShell.set_namespace(self, "coderain")
+            # Plasma's own wallpaper fills the lowest layer, so sit one above it
+            LayerShell.set_layer(self, LayerShell.Layer.BOTTOM if "KDE" in desktop else LayerShell.Layer.BACKGROUND)
+            LayerShell.set_exclusive_zone(self, -1)
+            for edge in (LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT, LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM):
+                LayerShell.set_anchor(self, edge, True)
+        else:
+            self.set_type_hint(Gdk.WindowTypeHint.DESKTOP)
+            self.set_keep_below(True)
+            self.stick()
+            self.move(box.x, box.y)
+        self.set_default_size(box.width, box.height)
+        self.area = Gtk.GLArea(auto_render=False, has_alpha=False)
+        self.area.set_required_version(3, 3)
+        self.area.connect("render", self.render)
+        self.area.connect("unrealize", lambda *_: setattr(self, "scene", None))
+        self.area.add_tick_callback(self.tick)
+        self.add(self.area)
+        self.connect("realize", lambda *_: self.input_shape_combine_region(cairo.Region()))
+        self.show_all()
+
+    def tick(self, area, clock):
+        s = self.app.store.of(self.display)
+        fps = min(s["Fps"], 30) if s["SaveBattery"] and self.app.battery else s["Fps"]
+        if not s["Paused"] and (clock.get_frame_time() - self.last) / 1e6 >= 1 / fps - 0.004:
+            area.queue_render()
+        return True
+
+    def render(self, area, _context):
+        if area.get_error():
+            print("Code Rain needs OpenGL 3.3:", area.get_error().message, file=sys.stderr)
+            self.app.quit()
+            return True
+        if self.scene is None:
+            try:
+                self.scene = Scene(self.app.store, self.display, self.app.code)
+            except Exception:
+                self.app.quit()  # it would only fail again on the next frame
+                raise
+        now = area.get_frame_clock().get_frame_time()
+        dt, self.last = min((now - self.last) / 1e6, 0.1), now
+        scale = area.get_scale_factor()
+        self.scene.draw(area.get_allocated_width() * scale, area.get_allocated_height() * scale, dt)
+        return True
+
+
+class SettingsWindow(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Code Rain settings", default_width=820, default_height=640, window_position=Gtk.WindowPosition.CENTER, icon_name="coderain")
+        self.app, self.store, self.display, self.filling, self.refresh = app, app.store, "", False, []
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        top = Gtk.Grid(row_spacing=8, column_spacing=12, margin=14)
+        self.which = Gtk.ComboBoxText()
+        self.which.append("", "All displays")
+        for key, label, _ in app.monitors():
+            self.which.append(key, label)
+        self.which.set_active_id("")
+        self.which.connect("changed", self.pick_display)
+        same = Gtk.Button(label="Use the all-displays settings", no_show_all=True)
+        same.connect("clicked", lambda *_: (self.store.forget(self.display), self.fill()))
+        self.refresh.append(lambda s: same.set_visible(self.display in self.store.displays))
+        looks = Gtk.ComboBoxText()
+        looks.append_text("Choose a look…")
+        for name in PRESETS:
+            looks.append_text(name)
+        looks.set_active(0)
+        looks.connect("changed", lambda c: c.get_active() > 0 and self.look(PRESETS[c.get_active_text()]))
+        for i, (text, widget) in enumerate((("Change settings for", self.which), ("Ready-made looks", looks))):
+            top.attach(Gtk.Label(label=text, xalign=0), 0, i, 1, 1)
+            top.attach(widget, 1, i, 1, 1)
+        top.attach(same, 2, 0, 1, 1)
+        root.pack_start(top, False, False, 0)
+
+        self.stack = Gtk.Stack()
+        middle = Gtk.Box()
+        middle.pack_start(Gtk.StackSidebar(stack=self.stack), False, False, 0)
+        middle.pack_start(self.stack, True, True, 0)
+        root.pack_start(middle, True, True, 0)
+
+        p = self.page("Background rain")
+        self.check(p, "Show the rain", "Rain")
+        arrows = Gtk.Box(spacing=4)
+        for text, angle in (("↓", 0), ("↑", 180), ("←", 270), ("→", 90), ("↘", 45), ("↙", 315), ("↗", 135), ("↖", 225)):
+            b = Gtk.Button(label=text)
+            b.set_tooltip_text({0: "Down", 180: "Up", 270: "Left", 90: "Right"}.get(angle, "Diagonal"))
+            b.connect("clicked", lambda _, a=angle: self.change(RainAngle=a, RainTurn=0))
+            arrows.pack_start(b, True, True, 0)
+        self.row(p, "Direction", arrows)
+        self.sliders(p, RAIN)
+        self.check(p, "Half the rain goes the other way", "RainBothWays")
+        self.check(p, "Tilt the letters to match the direction", "TiltLetters")
+
+        p = self.page("Cubes")
+        self.choice(p, "How they move", "CubeMove", CUBE_MOVES)
+        self.sliders(p, CUBES)
+        self.check(p, "Cubes explode", "Explode")
+        self.sliders(p, BLAST)
+
+        p = self.page("Whole screen")
+        self.choice(p, "Movement", "ViewMove", VIEW_MOVES)
+        self.sliders(p, VIEW)
+
+        p = self.page("Colours")
+        self.choice(p, "Colour set", "Scheme", [(n, n) for n in (*SCHEMES, CUSTOM)])
+        swatches = Gtk.Grid(column_spacing=8, row_spacing=6)
+        for i, name in enumerate(KINDS):
+            self.swatch(swatches, i, name, lambda s, i=i: self.shown(s)[i], lambda v, i=i: self.own_colour(i, v))
+        self.row(p, "Pick your own", swatches)
+        others = Gtk.Grid(column_spacing=8, row_spacing=6)
+        self.swatch(others, 0, "Background", lambda s: s["Background"], lambda v: self.change(Background=v))
+        self.swatch(others, 1, "Falling tip", lambda s: s["LeadColour"], lambda v: self.change(LeadColour=v))
+        self.row(p, "Other colours", others)
+        self.sliders(p, COLOUR)
+
+        p = self.page("General")
+        self.sliders(p, GENERAL)
+        self.choice(p, "Smoothness", "Fps", SPEEDS)
+        self.choice(p, "Sharpness", "Detail", DETAIL)
+        self.check(p, "Use less power when on battery", "SaveBattery")
+        self.check(p, "Pause", "Paused")
+        start = Gtk.CheckButton(label="Start when I log in", active=os.path.exists(AUTOSTART))
+        start.connect("toggled", lambda b: app.autostart(b.get_active()))
+        self.wide(p, start)
+
+        bottom = Gtk.Box(spacing=8, margin=12)
+        for text, action in (("Stop the wallpaper", app.quit), ("Close", self.close), ("Reset everything", lambda: self.look({})), ("Explode the cubes now", app.explode)):
+            b = Gtk.Button(label=text)
+            b.connect("clicked", lambda _, a=action: a())
+            (bottom.pack_start if text.startswith("Stop") else bottom.pack_end)(b, False, False, 0)
+        root.pack_start(bottom, False, False, 0)
+        self.add(root)
+        self.fill()
+        self.show_all()
+
+    def fill(self):
+        self.filling = True
+        s = self.store.of(self.display)
+        for f in self.refresh:
+            f(s)
+        self.filling = False
+
+    def change(self, **new):
+        if not self.filling:
+            self.store.change(self.display, **new)
+            self.fill()
+
+    def look(self, preset):
+        self.store.replace(self.display, preset)
+        self.fill()
+
+    def pick_display(self, combo):
+        self.display = combo.get_active_id() or ""
+        self.fill()
+
+    @staticmethod
+    def shown(s):
+        return s["Custom"] if s["Scheme"] == CUSTOM else SCHEMES[s["Scheme"]][0]
+
+    def own_colour(self, i, value):
+        colours = list(self.shown(self.store.of(self.display)))
+        colours[i] = value
+        self.change(Custom=colours, Scheme=CUSTOM)
+
+    def page(self, name):
+        grid = Gtk.Grid(row_spacing=8, column_spacing=14, margin=18)
+        grid.rows = 0
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroll.add(grid)
+        self.stack.add_titled(scroll, name, name)
+        return grid
+
+    @staticmethod
+    def row(grid, text, widget):
+        widget.set_hexpand(True)
+        grid.attach(Gtk.Label(label=text, xalign=0), 0, grid.rows, 1, 1)
+        grid.attach(widget, 1, grid.rows, 1, 1)
+        grid.rows += 1
+
+    @staticmethod
+    def wide(grid, widget):
+        grid.attach(widget, 0, grid.rows, 2, 1)
+        grid.rows += 1
+
+    def sliders(self, grid, table):
+        for text, key, unit, low, high, step in table:
+            bar = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, low, high, step)
+            bar.set_value_pos(Gtk.PositionType.RIGHT)
+            bar.connect("format-value", lambda _, v, u=unit: f"{v:.0f}{u}")
+            bar.connect("value-changed", lambda b, k=key: self.change(**{k: int(round(b.get_value()))}))
+            self.refresh.append(lambda s, b=bar, k=key: b.set_value(s[k]))
+            self.row(grid, text, bar)
+
+    def check(self, grid, text, key):
+        box = Gtk.CheckButton(label=text)
+        box.connect("toggled", lambda b: self.change(**{key: b.get_active()}))
+        self.refresh.append(lambda s: box.set_active(s[key]))
+        self.wide(grid, box)
+
+    def choice(self, grid, text, key, options):
+        combo = Gtk.ComboBoxText()
+        for label, _ in options:
+            combo.append_text(label)
+        combo.connect("changed", lambda c: self.change(**{key: options[c.get_active()][1]}))
+        self.refresh.append(lambda s: combo.set_active([v for _, v in options].index(s[key])))
+        self.row(grid, text, combo)
+
+    def swatch(self, grid, i, name, get, put):
+        button = Gtk.ColorButton(title=name)
+
+        def show(s):
+            v = get(s)
+            button.set_rgba(Gdk.RGBA((v >> 16 & 255) / 255, (v >> 8 & 255) / 255, (v & 255) / 255, 1))
+
+        def picked(b):
+            c = b.get_rgba()
+            put(round(c.red * 255) << 16 | round(c.green * 255) << 8 | round(c.blue * 255))
+        button.connect("color-set", picked)
+        self.refresh.append(show)
+        grid.attach(button, i % 4, i // 4 * 2, 1, 1)
+        grid.attach(Gtk.Label(label=name), i % 4, i // 4 * 2 + 1, 1, 1)
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="io.github.copperarch.CodeRain", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.walls, self.window, self.rebuilding, self.battery = [], None, 0, False
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", True)
+        self.store, self.code = Store(), Code()
+        self.hold()
+        self.check_battery()
+        GLib.timeout_add_seconds(10, self.check_battery)
+        screen = Gdk.Screen.get_default()
+        screen.connect("monitors-changed", self.screens_changed)
+        screen.connect("size-changed", self.screens_changed)
+        self.build()
+
+    def do_command_line(self, line):
+        args = line.get_arguments()[1:]
+        if "--quit" in args:
+            self.quit()
+        elif "--explode" in args:
+            self.explode()
+        elif "--settings" in args or line.get_is_remote():
+            if self.window is None:
+                self.window = SettingsWindow(self)
+                self.window.connect("destroy", lambda *_: setattr(self, "window", None))
+            self.window.present()
+        return 0
+
+    def do_shutdown(self):
+        if self.store.pending:
+            self.store.save()
+        Gtk.Application.do_shutdown(self)
+
+    def check_battery(self):
+        self.battery = on_battery()
+        return True
+
+    def explode(self):
+        self.store.bursts += 1
+
+    @staticmethod
+    def monitors():
+        """Key, label and monitor for each screen, from left to right."""
+        d = Gdk.Display.get_default()
+        found = sorted((d.get_monitor(i) for i in range(d.get_n_monitors())), key=lambda m: (m.get_geometry().x, m.get_geometry().y))
+        out, seen = [], {}
+        for i, m in enumerate(found):
+            key = f"{m.get_manufacturer() or ''} {m.get_model() or 'screen'}".strip()
+            seen[key] = seen.get(key, 0) + 1
+            if seen[key] > 1:
+                key += f" #{seen[key]}"
+            box, scale = m.get_geometry(), m.get_scale_factor()
+            out.append((key, f"Display {i + 1}: {key} ({box.width * scale} × {box.height * scale})", m))
+        return out
+
+    def screens_changed(self, *_):
+        if self.rebuilding:
+            GLib.source_remove(self.rebuilding)
+        self.rebuilding = GLib.timeout_add(1000, self.build)
+
+    def build(self):
+        self.rebuilding = 0
+        for w in self.walls:
+            w.destroy()
+        self.walls = [Wallpaper(self, m, key) for key, _, m in self.monitors()]
+        return False
+
+    @staticmethod
+    def autostart(on):
+        if on:
+            os.makedirs(os.path.dirname(AUTOSTART), exist_ok=True)
+            command = shutil.which("coderain") or os.path.realpath(__file__)
+            with open(AUTOSTART, "w", encoding="utf-8") as f:
+                f.write(f"[Desktop Entry]\nType=Application\nName=Code Rain wallpaper\nExec=\"{command}\"\nIcon=coderain\nX-GNOME-Autostart-enabled=true\n")
+        elif os.path.exists(AUTOSTART):
+            os.remove(AUTOSTART)
+
+
+if __name__ == "__main__":
+    import signal
+    os.nice(10)  # other programs come first
+    app = App()
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, app.quit)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, app.quit)
+    sys.exit(app.run(sys.argv))

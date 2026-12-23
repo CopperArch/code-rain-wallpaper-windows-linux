@@ -2,6 +2,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Vortice.D3DCompiler;
 using Vortice.Direct3D;
@@ -15,13 +16,23 @@ namespace CodeRain;
 struct Glyph { public Vector3 Pos; public uint Code; public Vector3 Tok; public uint Face; public Vector4 Rnd; }
 
 [StructLayout(LayoutKind.Sequential)]
-struct Column { public float X, Z, Head, Len; public uint Text; public float Gain; public Vector2 Pad; }
+struct Column { public float X, Z, Head, Len; public uint Text; public float Gain, Way, Pad; }
 
 [StructLayout(LayoutKind.Sequential)]
-struct FrameData { public Vector2 Scale, Cam; public float CellH, TextLen, MaxLen, Time; public Vector4 Wave0, Wave1, Wave2; }
+struct FrameData
+{
+    public Vector2 Scale, Cam; public float CellH, TextLen, MaxLen, Time; public Waves Waves;
+    public Vector2 Flow, Lane; public float RowStep, HalfRun, Tilt, RainGain; public Vector2 Roll, Pad; public Vector4 Lead; public Palette Palette;
+}
+
+[InlineArray(Scene.MaxCubes)] struct Waves { Vector4 first; }
+[InlineArray(Scheme.ThemeCount * Scheme.Kinds)] struct Palette { Vector4 first; }
 
 [StructLayout(LayoutKind.Sequential)]
-struct CubeData { public Vector3 Center; public float Age; public Vector3 Axis; public float Omega; public float ExplodeAt, LifeEnd, GlyphW, GlyphH; }
+struct PostData { public Vector2 Step, Seed; public Vector4 Back; public float Bright, Glow, Edges, Pad; }
+
+[StructLayout(LayoutKind.Sequential)]
+struct CubeData { public Vector3 Center; public float Age; public Vector3 Axis; public float Omega; public float ExplodeAt, LifeEnd, GlyphW, GlyphH, Angle, Size, Power, Build, Fade; public Vector3 Pad; }
 
 /// Device, shaders and the glyph atlas shared by every screen.
 sealed class Gpu : IDisposable
@@ -41,6 +52,8 @@ sealed class Gpu : IDisposable
         D3D11.D3D11CreateDevice(null, DriverType.Hardware, DeviceCreationFlags.BgraSupport,
             new[] { FeatureLevel.Level_11_0 }, out ID3D11Device? device, out ID3D11DeviceContext? ctx).CheckError();
         Device = device!; Ctx = ctx!;
+        // games and other programs get the graphics card first; drivers may refuse, which is fine
+        try { using var dxgi = Device.QueryInterface<IDXGIDevice>(); dxgi.SetGPUThreadPriority(-7); } catch (SharpGen.Runtime.SharpGenException) { }
 
         using var reader = new StreamReader(typeof(Gpu).Assembly.GetManifestResourceStream("Shaders.hlsl")!);
         string hlsl = reader.ReadToEnd();
@@ -85,7 +98,7 @@ sealed class Gpu : IDisposable
         ResourceOptionFlags.BufferStructured, (uint)Marshal.SizeOf<T>()));
 
     public ID3D11Buffer Constant<T>() where T : unmanaged =>
-        Device.CreateBuffer(new BufferDescription((uint)Marshal.SizeOf<T>(), BindFlags.ConstantBuffer));
+        Device.CreateBuffer(new BufferDescription((uint)Unsafe.SizeOf<T>(), BindFlags.ConstantBuffer));
 
     unsafe ID3D11ShaderResourceView BuildAtlas()
     {
@@ -125,39 +138,43 @@ sealed class Gpu : IDisposable
     public void Dispose() { Ctx.ClearState(); Ctx.Flush(); Ctx.Dispose(); Device.Dispose(); }
 }
 
-/// One code cube: assembles, turns, explodes, drifts away, then is reborn with new code.
+/// One code cube: assembles, turns, travels, explodes, drifts away, then is reborn with new code.
 sealed class CodeCube : IDisposable
 {
-    public const float ExplodeAt = 24, LifeEnd = 62;
     const int Rows = 18, Cols = 32;
     const float Half = 2.15f, GlyphH = 2 * Half / Rows, GlyphW = 2 * Half / Cols;
     static readonly Vector3[] R = { new(1, 0, 0), new(-1, 0, 0), new(0, 0, 1), new(0, 0, -1), new(1, 0, 0), new(1, 0, 0) };
     static readonly Vector3[] U = { new(0, 1, 0), new(0, 1, 0), new(0, 1, 0), new(0, 1, 0), new(0, 0, 1), new(0, 0, -1) };
 
     readonly Gpu gpu;
-    readonly int slot;
     readonly ID3D11Buffer buffer, constants;
     readonly ID3D11ShaderResourceView view;
-    double age;
+    double age, blastAge, travel;
+    bool exploded, placed;
     int count;
+    float angle, omega;
+    Vector2 offset, velocity, roam, heading;
     Vector3 center, axis;
-    float omega;
 
-    public CodeCube(Gpu gpu, int slot, double startAge, Random rng, float aspect)
+    public CodeCube(Gpu gpu, double startAge, Random rng)
     {
-        this.gpu = gpu; this.slot = slot; age = startAge;
+        this.gpu = gpu; age = startAge;
         buffer = gpu.Structured<Glyph>(6 * Rows * Cols);
         view = gpu.Device.CreateShaderResourceView(buffer);
         constants = gpu.Constant<CubeData>();
-        Reset(rng, aspect);
+        Reset(rng);
     }
 
-    void Reset(Random rng, float aspect)
+    void Reset(Random rng)
     {
         float Rand(float a, float b) => a + (b - a) * rng.NextSingle();
-        center = new Vector3((slot - 1) * 2.35f * aspect + Rand(-0.7f, 0.7f), Rand(-1.3f, 1.3f), Rand(15, 18.5f));
+        offset = new Vector2(Rand(-0.7f, 0.7f), Rand(-1.3f, 1.3f));
+        center.Z = Rand(15, 18.5f);
         axis = Vector3.Normalize(new Vector3(Rand(-0.6f, 0.6f), rng.Next(2) == 0 ? 1 : -1, Rand(-0.35f, 0.35f)));
         omega = Rand(0.2f, 0.32f);
+        angle = 0; exploded = false; placed = false; velocity = default;
+        float way = Rand(0.5f, 1.0f);
+        heading = new Vector2(rng.Next(2) == 0 ? MathF.Cos(way) : -MathF.Cos(way), rng.Next(2) == 0 ? MathF.Sin(way) : -MathF.Sin(way));
 
         var list = new List<Glyph>(6 * Rows * Cols);
         for (int face = 0; face < 6; face++)
@@ -185,23 +202,78 @@ sealed class CodeCube : IDisposable
         gpu.Ctx.UpdateSubresource(list.ToArray(), buffer);
     }
 
-    public void Step(double dt, Random rng, float aspect)
+    static double Build(Settings s) => s.Explode ? Math.Min(s.BuildTime, s.ExplodeAfter * 0.8) : s.BuildTime;
+
+    public void Step(double dt, Settings s, bool burst, int slot, Random rng, float aspect)
     {
         age += dt;
-        if (age > LifeEnd) { age = 0; Reset(rng, aspect); }
+        if (age < 0) return;
+        if (exploded)
+        {
+            // the pieces keep the cube's momentum for a while
+            center += new Vector3(velocity * (float)dt, 0);
+            velocity *= MathF.Exp(-(float)dt * 0.5f);
+            if (age > blastAge + s.FloatTime) { age = 0; Reset(rng); }
+            return;
+        }
+        angle += omega * (float)(s.CubeSpin / 100 * dt);
+        Travel((float)dt, s, slot, aspect);
+        if ((s.Explode && age >= s.ExplodeAfter) || (burst && age >= Build(s))) { exploded = true; blastAge = age; }
+    }
+
+    void Travel(float dt, Settings s, int slot, float aspect)
+    {
+        float speed = (float)s.CubeSpeed / 100, size = (float)s.CubeSize / 100, range = (float)s.CubeRange / 100;
+        int total = Math.Max(1, (int)s.CubeCount);
+        var home = new Vector2(((slot + 0.5f) / total * 2 - 1) * 3.5f * aspect, 0) + offset;
+        var reach = new Vector2(Math.Max(0, center.Z / Scene.Fov * aspect - 2.7f * size), Math.Max(0, center.Z / Scene.Fov - 2.7f * size)) * range;
+        travel += dt * speed * 0.25;
+        float a = (float)travel + slot * MathF.Tau / total;
+
+        if (s.CubeMove == CubeMove.Bounce)
+        {
+            roam += heading * speed * 1.2f * dt;
+            if (MathF.Abs(roam.X) > reach.X) { heading.X = MathF.Abs(heading.X) * -MathF.Sign(roam.X); roam.X = Math.Clamp(roam.X, -reach.X, reach.X); }
+            if (MathF.Abs(roam.Y) > reach.Y) { heading.Y = MathF.Abs(heading.Y) * -MathF.Sign(roam.Y); roam.Y = Math.Clamp(roam.Y, -reach.Y, reach.Y); }
+        }
+        var target = s.CubeMove switch
+        {
+            CubeMove.Bounce => roam,
+            CubeMove.Circle => new Vector2(MathF.Cos(a), MathF.Sin(a)) * reach,
+            CubeMove.FigureEight => new Vector2(MathF.Sin(a), MathF.Sin(2 * a)) * reach,
+            CubeMove.SideToSide => new Vector2(MathF.Sin(a) * reach.X, home.Y),
+            CubeMove.UpDown => new Vector2(home.X, MathF.Sin(a) * reach.Y),
+            CubeMove.Wander => new Vector2(MathF.Sin(a * 0.9f) * 0.6f + MathF.Sin(a * 1.7f + slot * 2) * 0.4f, MathF.Cos(a * 1.3f) * 0.6f + MathF.Sin(a * 0.7f + slot) * 0.4f) * reach,
+            _ => home,
+        };
+        var now = new Vector2(center.X, center.Y);
+        if (!placed) { now = s.CubeMove == CubeMove.Bounce ? home : target; placed = true; }
+        // easing towards the target keeps changes of style smooth
+        var next = Vector2.Lerp(now, target, 1 - MathF.Exp(-dt * 4));
+        if (s.CubeMove != CubeMove.Bounce) roam = next;
+        if (dt > 0) velocity = (next - now) / dt;
+        center.X = next.X; center.Y = next.Y;
     }
 
     /// Expanding ring that brightens the rain: xy = place, z = radius, w = strength.
-    public Vector4 Wave()
+    public Vector4 Wave(Settings s)
     {
-        float t = (float)age - ExplodeAt;
-        return t < 0 ? default : new Vector4(center.X / center.Z * 14, center.Y / center.Z * 14, t * 3.5f, MathF.Exp(-t * 0.6f));
+        if (!exploded) return default;
+        float t = (float)(age - blastAge);
+        return new Vector4(center.X / center.Z * 14, center.Y / center.Z * 14, t * 3.5f, MathF.Exp(-t * 0.6f) * MathF.Min(2, (float)s.ExplodePower / 100));
     }
 
-    public void Draw()
+    public void Draw(Settings s)
     {
         if (age < 0) return;
-        var data = new CubeData { Center = center, Age = (float)age, Axis = axis, Omega = omega, ExplodeAt = ExplodeAt, LifeEnd = LifeEnd, GlyphW = GlyphW, GlyphH = GlyphH };
+        double blast = exploded ? blastAge : s.Explode ? s.ExplodeAfter : age + 1000;
+        var data = new CubeData
+        {
+            Center = center, Age = (float)age, Axis = axis, Omega = omega * (float)s.CubeSpin / 100,
+            ExplodeAt = (float)blast, LifeEnd = (float)(blast + s.FloatTime), GlyphW = GlyphW, GlyphH = GlyphH,
+            Angle = angle, Size = (float)s.CubeSize / 100, Power = (float)s.ExplodePower / 100, Build = (float)Build(s),
+            Fade = (float)Math.Min(7, s.FloatTime * 0.4),
+        };
         gpu.Ctx.UpdateSubresource(in data, constants);
         gpu.Ctx.VSSetConstantBuffer(1, constants);
         gpu.Ctx.VSSetShaderResource(0, view);
@@ -217,8 +289,10 @@ sealed class CodeCube : IDisposable
 /// The whole picture for one screen, drawn into any render target.
 sealed class Scene : IDisposable
 {
-    const float CellH = 0.36f, Fov = 2.4142f; // 1 / tan(45 / 2)
-    const int MaxLen = 44;
+    public const int MaxCubes = 6;
+    public const float Fov = 2.4142f; // 1 / tan(45 / 2)
+    const float BaseCell = 0.36f;
+    static readonly (float Z, float Gain)[] Layers = { (17f, 0.75f), (23f, 0.5f), (31f, 0.32f) };
 
     sealed record Target(ID3D11Texture2D Tex, ID3D11RenderTargetView Rtv, ID3D11ShaderResourceView Srv, int W, int H) : IDisposable
     {
@@ -227,45 +301,48 @@ sealed class Scene : IDisposable
 
     readonly Gpu gpu;
     readonly Random rng;
-    readonly int w, h;
+    readonly int w, h, seed;
+    int detail;
+    readonly string display;
     readonly float aspect;
-    readonly Target hdr, a1, a2, b1, b2;
-    readonly ID3D11Buffer frame, post, columnBuffer;
-    readonly ID3D11ShaderResourceView columnView;
-    readonly Column[] columns;
-    readonly float[] speeds;
-    readonly CodeCube[] cubes;
-    double time;
+    Target hdr = null!, a1 = null!, a2 = null!, b1 = null!, b2 = null!;
+    readonly ID3D11Buffer frame, post;
+    readonly List<CodeCube> cubes = new();
+    ID3D11Buffer? columnBuffer;
+    ID3D11ShaderResourceView? columnView;
+    Column[] columns = Array.Empty<Column>();
+    float[] speeds = Array.Empty<float>();
+    Settings settings;
+    object? layout;
+    int maxLen = 1, bursts = Settings.Bursts;
+    float cellH, halfRun; // halfRun is per unit of depth
+    double time, turned, viewPhase, hue;
+    // the view's place, turn and zoom; "jump" is the leftover from a settings change, eased away
+    Vector4 viewNow, viewJump;
 
-    public Scene(Gpu gpu, int w, int h, int seed)
+    public Scene(Gpu gpu, int w, int h, int seed, string display = "")
     {
-        this.gpu = gpu; this.w = w; this.h = h;
+        this.display = display;
+        this.gpu = gpu; this.w = w; this.h = h; this.seed = seed;
         rng = new Random(seed);
         aspect = (float)w / h;
-        hdr = Make(w, h);
-        a1 = Make(w / 4, h / 4); a2 = Make(w / 4, h / 4);
-        b1 = Make(w / 16, h / 16); b2 = Make(w / 16, h / 16);
         frame = gpu.Constant<FrameData>();
-        post = gpu.Constant<Vector4>();
+        post = gpu.Constant<PostData>();
 
-        var list = new List<Column>();
-        foreach (var (z, gain) in new[] { (17f, 0.75f), (23f, 0.5f), (31f, 0.32f) })
+        settings = Settings.For(display);
+        MakeTargets(settings.Detail);
+        viewNow = View(settings);
+        LayRain(settings);
+
+        // spread the cubes through the cycle so their explosions take turns
+        double cycle = settings.ExplodeAfter + settings.FloatTime, phase = rng.NextDouble() * Math.Min(6, settings.ExplodeAfter / 4);
+        int n = (int)settings.CubeCount;
+        for (int i = 0; i < n; i++)
         {
-            float half = z / Fov * aspect + 1, step = CellH * 0.95f;
-            for (float x = -half; x < half; x += step)
-                if (rng.NextSingle() < 0.62f)
-                    list.Add(new Column { X = x, Z = z, Gain = gain });
+            double age = settings.Explode ? i * Math.Min(cycle / n, 25) : -i * 2;
+            if (settings.Explode && age > settings.ExplodeAfter) age -= cycle;
+            cubes.Add(new CodeCube(gpu, age - phase, rng));
         }
-        columns = list.ToArray();
-        speeds = new float[columns.Length];
-        for (int i = 0; i < columns.Length; i++) { Respawn(i); columns[i].Head = rng.NextSingle() * 90 - 20; }
-        columnBuffer = gpu.Structured<Column>(columns.Length);
-        columnView = gpu.Device.CreateShaderResourceView(columnBuffer);
-
-        double phase = rng.NextDouble() * 6;
-        cubes = new CodeCube[3];
-        for (int i = 0; i < 3; i++)
-            cubes[i] = new CodeCube(gpu, i, new[] { 0.0, -21, 21 }[i] - phase, rng, aspect);
     }
 
     Target Make(int tw, int th)
@@ -276,58 +353,213 @@ sealed class Scene : IDisposable
         return new Target(tex, gpu.Device.CreateRenderTargetView(tex), gpu.Device.CreateShaderResourceView(tex), tw, th);
     }
 
-    void Respawn(int i)
+    /// Everything is drawn at this share of the screen's size and scaled up at the end.
+    void MakeTargets(int percent)
     {
-        columns[i].Head = -rng.NextSingle() * 25;
-        columns[i].Len = 12 + rng.NextSingle() * (MaxLen - 13);
-        columns[i].Text = (uint)rng.Next(gpu.TextLen);
-        speeds[i] = 3.5f + rng.NextSingle() * 7;
+        if (detail == percent) return;
+        if (detail != 0) FreeTargets();
+        detail = percent;
+        int tw = w * percent / 100, th = h * percent / 100;
+        hdr = Make(tw, th);
+        a1 = Make(tw / 4, th / 4); a2 = Make(tw / 4, th / 4);
+        b1 = Make(tw / 16, th / 16); b2 = Make(tw / 16, th / 16);
+    }
+
+    void FreeTargets() { hdr.Dispose(); a1.Dispose(); a2.Dispose(); b1.Dispose(); b2.Dispose(); }
+
+    static float RowStep(float cell, double degrees)
+    {
+        double a = degrees * Math.PI / 180;
+        return cell * (float)(0.88 * Math.Abs(Math.Cos(a)) + 0.6 * Math.Abs(Math.Sin(a)));
+    }
+
+    /// Fills the view with lanes of rain, wide enough for its direction and for how far the view moves.
+    void LayRain(Settings s)
+    {
+        var key = (s.RainAngle, s.RainTurn != 0, s.RainAmount, s.RainLength, s.TextSize, s.RainBothWays, s.ViewMove, s.ViewAmount);
+        if (key.Equals(layout)) return;
+        layout = key;
+        var fixedRng = new Random(seed); // same pattern each time, so dragging a slider does not flicker
+        cellH = BaseCell * (float)s.TextSize / 100;
+        maxLen = Math.Max(4, (int)(44 * s.RainLength / 100));
+
+        float shift = 0.4f + Shift(s);
+        double a = s.RainAngle * Math.PI / 180;
+        float cos = (float)Math.Abs(Math.Cos(a)), sin = (float)Math.Abs(Math.Sin(a));
+        bool anyAngle = s.RainTurn != 0 || s.ViewMove is ViewMove.Spin or ViewMove.Sway;
+        float nearest = Layers[0].Z, wide = aspect / Fov + shift / nearest, tall = 1 / Fov + shift / nearest;
+        float across = cos * wide + sin * tall;
+        halfRun = sin * wide + cos * tall;
+        if (anyAngle) across = halfRun = MathF.Sqrt(wide * wide + tall * tall);
+
+        var list = new List<Column>();
+        foreach (var (z, gain) in Layers)
+            for (float x = -across * z; x < across * z; x += cellH * 0.95f)
+            {
+                // longer runs need more drops to look equally full
+                double drops = 0.62 * s.RainAmount / 100 * halfRun / tall;
+                int n = (int)drops + (fixedRng.NextDouble() < drops % 1 ? 1 : 0);
+                for (int i = 0; i < n; i++)
+                    list.Add(new Column { X = x, Z = z, Gain = gain, Way = s.RainBothWays && fixedRng.Next(2) == 0 ? -1 : 1 });
+            }
+        if (list.Count == 0) list.Add(new Column { Z = nearest, Way = 1 });
+        columns = list.ToArray();
+        speeds = new float[columns.Length];
+        for (int i = 0; i < columns.Length; i++)
+        {
+            Respawn(i, fixedRng);
+            columns[i].Head = fixedRng.NextSingle() * (Rows(i) + columns[i].Len);
+        }
+        columnView?.Dispose(); columnBuffer?.Dispose();
+        columnBuffer = gpu.Structured<Column>(columns.Length);
+        columnView = gpu.Device.CreateShaderResourceView(columnBuffer);
+    }
+
+    float Rows(int i) => 2 * halfRun * columns[i].Z / RowStep(cellH, settings.RainAngle + turned);
+
+    void Respawn(int i, Random r)
+    {
+        columns[i].Head = -r.NextSingle() * 25;
+        columns[i].Len = Math.Max(3, (12 + r.NextSingle() * 31) * maxLen / 44f);
+        columns[i].Text = (uint)r.Next(gpu.TextLen);
+        speeds[i] = 3.5f + r.NextSingle() * 7;
+    }
+
+    /// Furthest the view slides sideways, in world units.
+    static float Shift(Settings s) => s.ViewMove switch
+    {
+        ViewMove.Still or ViewMove.Spin or ViewMove.Sway or ViewMove.Zoom => 0,
+        ViewMove.Drift => (float)s.ViewAmount / 25 * 0.7f,
+        _ => (float)s.ViewAmount / 25,
+    };
+
+    /// x, y = slide, z = turn in radians, w = zoom.
+    Vector4 View(Settings s)
+    {
+        float p = (float)viewPhase, size = Shift(s), a = p * 0.4f, amount = (float)s.ViewAmount / 100;
+        return s.ViewMove switch
+        {
+            ViewMove.Drift => new(MathF.Sin(p * 0.07f) * size, MathF.Sin(p * 0.053f) * size * 0.57f, 0, 1),
+            ViewMove.Circle => new(MathF.Cos(a) * size, MathF.Sin(a) * size, 0, 1),
+            ViewMove.SideToSide => new(MathF.Sin(a) * size, 0, 0, 1),
+            ViewMove.UpDown => new(0, MathF.Sin(a) * size, 0, 1),
+            ViewMove.FigureEight => new(MathF.Sin(a) * size, MathF.Sin(2 * a) * size * 0.6f, 0, 1),
+            ViewMove.Spin => new(0, 0, p * 0.1f, 1),
+            ViewMove.Sway => new(0, 0, MathF.Sin(a) * amount * 0.8f, 1),
+            ViewMove.Zoom => new(0, 0, 0, 1 + (0.5f - 0.5f * MathF.Cos(a)) * amount * 2),
+            _ => new(0, 0, 0, 1),
+        };
     }
 
     public void Step(double dt)
     {
+        var s = Settings.For(display);
+        dt *= s.Speed / 100;
         time += dt;
+        hue = (hue + s.ColourCycle * dt) % 360;
+        if (s.ColourCycle == 0) hue = 0;
+        turned = s.RainTurn == 0 ? 0 : (turned + s.RainTurn * dt) % 360;
+
+        bool changed = !ReferenceEquals(s, settings);
+        settings = s;
+        viewPhase += dt * s.ViewSpeed / 100;
+        var target = View(s);
+        if (changed)
+        {
+            LayRain(s);
+            MakeTargets(s.Detail);
+            viewJump = viewNow - target;
+            viewJump.Z = MathF.IEEERemainder(viewJump.Z, MathF.Tau);
+        }
+        viewJump *= MathF.Exp(-(float)dt * 3);
+        viewNow = target + viewJump;
+
         for (int i = 0; i < columns.Length; i++)
         {
-            columns[i].Head += speeds[i] * (float)dt;
-            float rows = 2 * (columns[i].Z / Fov + 1) / (CellH * 0.88f);
-            if (columns[i].Head > rows + columns[i].Len) Respawn(i);
+            columns[i].Head += speeds[i] * (float)(dt * s.RainSpeed / 100);
+            if (columns[i].Head > Rows(i) + columns[i].Len) Respawn(i, rng);
         }
-        foreach (var cube in cubes) cube.Step(dt, rng, aspect);
+
+        int want = (int)s.CubeCount;
+        while (cubes.Count > want) { cubes[^1].Dispose(); cubes.RemoveAt(cubes.Count - 1); }
+        while (cubes.Count < want) cubes.Add(new CodeCube(gpu, 0, rng));
+        bool burst = bursts != Settings.Bursts;
+        bursts = Settings.Bursts;
+        for (int i = 0; i < cubes.Count; i++) cubes[i].Step(dt, s, burst, i, rng, aspect);
+    }
+
+    static Vector3 Linear(int rgb) => new(
+        MathF.Pow(((rgb >> 16) & 255) / 255f, 2.2f), MathF.Pow(((rgb >> 8) & 255) / 255f, 2.2f), MathF.Pow((rgb & 255) / 255f, 2.2f));
+
+    /// Turns a colour around the colour wheel, leaving greys alone.
+    static int Shifted(int rgb, double degrees)
+    {
+        if (degrees == 0) return rgb;
+        float r = (rgb >> 16) & 255, g = (rgb >> 8) & 255, b = rgb & 255;
+        float max = MathF.Max(r, MathF.Max(g, b)), min = MathF.Min(r, MathF.Min(g, b)), range = max - min;
+        if (range == 0) return rgb;
+        double hue = max == r ? (g - b) / range : max == g ? 2 + (b - r) / range : 4 + (r - g) / range;
+        hue = ((hue + degrees / 60) % 6 + 6) % 6;
+        int Channel(double n)
+        {
+            double k = (n + hue) % 6;
+            return (int)(max - range * Math.Clamp(Math.Min(k, 4 - k), 0, 1));
+        }
+        return Channel(5) << 16 | Channel(3) << 8 | Channel(1);
     }
 
     public void Draw(ID3D11RenderTargetView output)
     {
+        var s = settings;
         var c = gpu.Ctx;
-        c.UpdateSubresource(columns, columnBuffer);
+        c.UpdateSubresource(columns, columnBuffer!);
+        double angle = (s.RainAngle + turned) * Math.PI / 180;
+        var flow = new Vector2((float)Math.Sin(angle), -(float)Math.Cos(angle));
         var data = new FrameData
         {
-            Scale = new Vector2(Fov / aspect, Fov),
-            Cam = new Vector2((float)Math.Sin(time * 0.07) * 0.7f, (float)Math.Sin(time * 0.053) * 0.4f),
-            CellH = CellH, TextLen = gpu.TextLen, MaxLen = MaxLen, Time = (float)(time % 600),
-            Wave0 = cubes[0].Wave(), Wave1 = cubes[1].Wave(), Wave2 = cubes[2].Wave(),
+            Scale = new Vector2(Fov / aspect, Fov) * viewNow.W, Cam = new Vector2(viewNow.X, viewNow.Y),
+            CellH = cellH, TextLen = gpu.TextLen, MaxLen = maxLen, Time = (float)(time % 600),
+            Flow = flow, Lane = new Vector2(-flow.Y, flow.X), RowStep = RowStep(cellH, s.RainAngle + turned), HalfRun = halfRun,
+            Tilt = s.TiltLetters ? 1 : 0, RainGain = (float)s.RainBright / 100,
+            Roll = new Vector2(MathF.Cos(viewNow.Z), MathF.Sin(viewNow.Z)),
+            Lead = new Vector4(Linear(Shifted(s.LeadColour, hue)), 1),
         };
+        for (int i = 0; i < cubes.Count; i++) data.Waves[i] = cubes[i].Wave(s);
+        var themes = Scheme.ThemesOf(s);
+        for (int t = 0; t < Scheme.ThemeCount; t++)
+            for (int k = 0; k < Scheme.Kinds; k++)
+                data.Palette[t * Scheme.Kinds + k] = new Vector4(Linear(Shifted(themes[t % themes.Length][k], hue)), 1);
         c.UpdateSubresource(in data, frame);
 
         c.RSSetState(gpu.NoCull);
         c.PSSetSampler(0, gpu.Sampler);
         c.OMSetBlendState(gpu.Additive);
-        Begin(hdr.Rtv, w, h);
+        Begin(hdr.Rtv, hdr.W, hdr.H);
         c.ClearRenderTargetView(hdr.Rtv, new Color4(0, 0, 0, 1));
         c.IASetPrimitiveTopology(PrimitiveTopology.TriangleStrip);
         c.VSSetConstantBuffer(0, frame);
         c.VSSetShaderResource(1, gpu.Text);
-        c.VSSetShaderResource(2, columnView);
+        c.VSSetShaderResource(2, columnView!);
         c.PSSetShaderResource(3, gpu.Atlas);
         c.PSSetShader(gpu.GlyphPS);
         c.VSSetShader(gpu.RainVS);
-        c.DrawInstanced(4, (uint)(columns.Length * MaxLen), 0, 0);
-        foreach (var cube in cubes) cube.Draw();
+        if (s.Rain) c.DrawInstanced(4, (uint)(columns.Length * maxLen), 0, 0);
+        foreach (var cube in cubes) cube.Draw(s);
 
         c.OMSetBlendState(null);
         c.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
         c.VSSetShader(gpu.FullVS);
-        Pass(gpu.DownPS, hdr, a1.Rtv, a1.W, a1.H, 1f / w, 1f / h);
+        if (s.Glow > 0) DrawGlow();
+        c.PSUnsetShaderResource(0);
+        c.PSSetShaderResource(1, a1.Srv);
+        c.PSSetShaderResource(2, b1.Srv);
+        Pass(gpu.FinalPS, hdr, output, w, h, 0, 0);
+        c.PSUnsetShaderResource(0); c.PSUnsetShaderResource(1); c.PSUnsetShaderResource(2);
+    }
+
+    void DrawGlow()
+    {
+        Pass(gpu.DownPS, hdr, a1.Rtv, a1.W, a1.H, 1f / hdr.W, 1f / hdr.H);
         Pass(gpu.BlurPS, a1, a2.Rtv, a1.W, a1.H, 1f / a1.W, 0);
         Pass(gpu.BlurPS, a2, a1.Rtv, a1.W, a1.H, 0, 1f / a1.H);
         Pass(gpu.DownPS, a1, b1.Rtv, b1.W, b1.H, 1f / a1.W, 1f / a1.H);
@@ -336,11 +568,6 @@ sealed class Scene : IDisposable
             Pass(gpu.BlurPS, b1, b2.Rtv, b1.W, b1.H, 1f / b1.W, 0);
             Pass(gpu.BlurPS, b2, b1.Rtv, b1.W, b1.H, 0, 1f / b1.H);
         }
-        c.PSUnsetShaderResource(0);
-        c.PSSetShaderResource(1, a1.Srv);
-        c.PSSetShaderResource(2, b1.Srv);
-        Pass(gpu.FinalPS, hdr, output, w, h, 0, 0);
-        c.PSUnsetShaderResource(0); c.PSUnsetShaderResource(1); c.PSUnsetShaderResource(2);
     }
 
     void Begin(ID3D11RenderTargetView rtv, int tw, int th)
@@ -354,7 +581,15 @@ sealed class Scene : IDisposable
         var c = gpu.Ctx;
         c.PSUnsetShaderResource(0);
         Begin(output, tw, th);
-        var data = new Vector4(sx, sy, rng.NextSingle() * 50, rng.NextSingle() * 50);
+        // undo the shader's exposure curve so the chosen background is the colour you see
+        static float Undo(float v) => -MathF.Log(1 - MathF.Min(v, 0.98f)) / 1.5f;
+        var back = Linear(settings.Background);
+        var data = new PostData
+        {
+            Step = new Vector2(sx, sy), Seed = new Vector2(rng.NextSingle() * 50, rng.NextSingle() * 50),
+            Back = new Vector4(Undo(back.X), Undo(back.Y), Undo(back.Z), 0),
+            Bright = (float)settings.Brightness / 100, Glow = (float)settings.Glow / 100, Edges = (float)settings.Vignette / 100,
+        };
         c.UpdateSubresource(in data, post);
         c.PSSetConstantBuffer(0, post);
         c.PSSetShader(ps);
@@ -365,7 +600,7 @@ sealed class Scene : IDisposable
     public void Dispose()
     {
         foreach (var cube in cubes) cube.Dispose();
-        hdr.Dispose(); a1.Dispose(); a2.Dispose(); b1.Dispose(); b2.Dispose();
-        frame.Dispose(); post.Dispose(); columnView.Dispose(); columnBuffer.Dispose();
+        FreeTargets();
+        frame.Dispose(); post.Dispose(); columnView?.Dispose(); columnBuffer?.Dispose();
     }
 }

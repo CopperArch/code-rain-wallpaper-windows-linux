@@ -1,0 +1,30 @@
+# Pushing a tag such as v1.0 builds every download and publishes them as a release.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+      - name: Build
+        run: |
+          for cpu in x64 arm64; do
+            dotnet publish src -c Release -r win-$cpu --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -o out/$cpu
+            7z a "CodeRain-windows-$cpu.zip" "./out/$cpu/CodeRain.exe"
+          done
+          git archive --prefix=code-rain/ -o CodeRain-linux.tar.gz HEAD linux src/code
+      - name: Publish
+        run: gh release create "$TAG" CodeRain-windows-x64.zip CodeRain-windows-arm64.zip CodeRain-linux.tar.gz --title "Code Rain $TAG" --generate-notes

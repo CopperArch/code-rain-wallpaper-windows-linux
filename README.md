@@ -72,3 +72,7 @@ Any code you put in `src/code` (`.cs`, `.py`, `.rs`, `.js`, `.sql`, `.go`) joins
 
 The Windows version is C# and Direct3D 11, through [Vortice](https://github.com/amerkoleci/Vortice.Windows).
 The Linux version is Python, GTK and OpenGL. The browser demo uses the Linux version's shaders.
+
+## License
+
+[GPL-3.0](LICENSE)

@@ -72,7 +72,7 @@ SCHEMES = {
 }
 DEFAULTS = dict(
     Rain=True, RainAngle=0, RainTurn=0, RainBothWays=False, TiltLetters=False, RainSpeed=100, RainAmount=100, RainLength=100, RainBright=100, TextSize=100,
-    CubeCount=3, CubeSize=100, Cube1Size=100, Cube2Size=100, Cube3Size=100, Cube4Size=100, Cube5Size=100, Cube6Size=100, CubeSpin=100, CubeMove="Still", CubeSpeed=100, CubeRange=80, BuildTime=10, Explode=True, ExplodeAfter=24, ExplodePower=100, FloatTime=38,
+    CubeCount=3, CubeSize=100, Cube1Size=100, Cube2Size=100, Cube3Size=100, Cube4Size=100, Cube5Size=100, Cube6Size=100, CubeSpin=100, CubeMove="Still", CubeSpeed=100, CubeRange=80, BuildTime=10, CubesCollide=True, Explode=True, ExplodeAfter=24, ExplodePower=100, FloatTime=38,
     ViewMove="Drift", ViewSpeed=100, ViewAmount=25,
     Scheme=ORIGINAL, Custom=SCHEMES["Matrix green"][0], LeadColour=0xE0FFED, Background=0x0E131A, ColourCycle=0, Brightness=100, Glow=100, Vignette=100,
     Speed=100, Fps=30, Detail=100, SaveBattery=True, Paused=False, AutoUpdate=True, Randomised=[], RandomEvery=30)
@@ -118,7 +118,7 @@ CHANCE = {key: lambda low=low, high=high, step=step: low + random.randint(0, (hi
     ("ExplodeAfter", 8, 60, 1), ("ExplodePower", 50, 400, 10), ("FloatTime", 6, 40, 1), ("ViewSpeed", 20, 250, 10), ("ViewAmount", 5, 60, 1),
     ("ColourCycle", 0, 60, 1), ("Brightness", 80, 150, 5), ("Glow", 50, 250, 5), ("Vignette", 0, 200, 5), ("Speed", 50, 200, 5))}
 CHANCE.update(
-    Rain=lambda: random.random() < 7 / 8, RainBothWays=lambda: random.random() < 1 / 3, TiltLetters=lambda: random.random() < 1 / 2, Explode=lambda: random.random() < 3 / 4,
+    Rain=lambda: random.random() < 7 / 8, RainBothWays=lambda: random.random() < 1 / 3, TiltLetters=lambda: random.random() < 1 / 2, CubesCollide=lambda: random.random() < 3 / 4, Explode=lambda: random.random() < 3 / 4,
     CubeMove=lambda: random.choice(CUBE_MOVES)[1], ViewMove=lambda: random.choice(VIEW_MOVES)[1], Scheme=lambda: random.choice(list(SCHEMES)),
     Custom=lambda: [colour(0.45, 1, 1) for _ in KINDS], Background=lambda: colour(0.6, 0, 0.16), LeadColour=lambda: colour(0.25, 1, 1))
 EVERYTHING = [k for k in CHANCE if k != "Custom"]  # own colours only count with their own colour set
@@ -372,22 +372,20 @@ class Table:
 class Layer:
     """A picture to draw into and read back."""
 
-    def __init__(self, w, h, deep=False):
-        self.w, self.h, self.depth = max(1, w), max(1, h), GL.glGenRenderbuffers(1) if deep else None
-        self.tex = texture(GL.GL_LINEAR)
-        GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_R11F_G11F_B10F, self.w, self.h, 0, GL.GL_RGB, GL.GL_FLOAT, None)
+    def __init__(self, w, h, depth=False):
+        self.w, self.h = max(1, w), max(1, h)
+        self.tex = texture(GL.GL_NEAREST if depth else GL.GL_LINEAR)
+        inside, kind, number = (GL.GL_DEPTH_COMPONENT24, GL.GL_DEPTH_COMPONENT, GL.GL_UNSIGNED_INT) if depth else (GL.GL_R11F_G11F_B10F, GL.GL_RGB, GL.GL_FLOAT)
+        GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, inside, self.w, self.h, 0, kind, number, None)
         self.fbo = GL.glGenFramebuffers(1)
         GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self.fbo)
-        GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, self.tex, 0)
-        if deep:
-            GL.glBindRenderbuffer(GL.GL_RENDERBUFFER, self.depth)
-            GL.glRenderbufferStorage(GL.GL_RENDERBUFFER, GL.GL_DEPTH_COMPONENT24, self.w, self.h)
-            GL.glFramebufferRenderbuffer(GL.GL_FRAMEBUFFER, GL.GL_DEPTH_ATTACHMENT, GL.GL_RENDERBUFFER, self.depth)
+        GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_DEPTH_ATTACHMENT if depth else GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, self.tex, 0)
+        if depth:
+            GL.glDrawBuffer(GL.GL_NONE)
+            GL.glReadBuffer(GL.GL_NONE)
 
     def free(self):
         GL.glDeleteFramebuffers(1, [self.fbo])
-        if self.depth is not None:
-            GL.glDeleteRenderbuffers(1, [self.depth])
         GL.glDeleteTextures([self.tex])
 
 
@@ -478,7 +476,7 @@ class Cube:
         weight = (HALF * self.size) ** 3 / len(self.place)
         for cube in cubes:
             half = HALF * cube.size
-            block = half * cube.cover(s)
+            block = half * cube.cover(s) if s["CubesCollide"] else 0
             if block <= 0:
                 continue
             block += 0.12 * self.size
@@ -611,7 +609,7 @@ class Cube:
         return dict(center=tuple(self.pos), axis=(x / sin, y / sin, z / sin) if sin > 1e-5 else (0.0, 1.0, 0.0), angle=2 * math.atan2(sin, w), size=float(self.size))
 
     def draw_box(self, program, s):
-        """Draws the block that hides what is behind the cube. All cubes do this before anything else is drawn."""
+        """Draws the block that dims what is behind the cube. All cubes do this before anything else is drawn."""
         cover = self.cover(s)
         if cover:
             program.use(**self.shape(), cover=float(cover), flash=2)
@@ -637,9 +635,9 @@ def size_of(s, slot):
 
 
 def fit(s, aspect):
-    """Cubes are solid, so a crowd gets more room to move in and shrinks if the screen still cannot hold it."""
+    """Cubes that bounce off each other need space, so a crowd gets more room to move in and shrinks if the screen still cannot hold it."""
     reach, count = s["CubeRange"] / 100, int(s["CubeCount"])
-    if count < 2:
+    if count < 2 or not s["CubesCollide"]:
         return 1.0, reach
     load = (sum(size_of(s, i) ** 3 for i in range(count)) / (8 * min(max(aspect, 0.4), 2))) ** (1 / 3)
     return 1 / max(1.0, load), max(reach, min(1.0, load))
@@ -742,9 +740,9 @@ def hit(a, b, most):
 
 
 def collide(cubes, dt, s):
-    """Cubes are solid, however they move: they knock each other away and set each other spinning."""
+    """Solid cubes, however they move, knock each other away and set each other spinning."""
     most = 2 * (s["CubeSpeed"] / 100 * 1.2 + 2) * dt
-    solid = [c for c in cubes if c.age >= 0 and not c.exploded]
+    solid = [c for c in cubes if s["CubesCollide"] and c.age >= 0 and not c.exploded]
     for i, a in enumerate(solid):
         for b in solid[i + 1:]:
             hit(a, b, most)
@@ -805,7 +803,7 @@ class Scene:
         for layer in self.layers:
             layer.free()
         w, h = w * self.settings["Detail"] // 100, h * self.settings["Detail"] // 100  # drawn at this size, scaled up at the end
-        self.layers = [Layer(w, h, True)] + [Layer(w // n, h // n) for n in (4, 4, 16, 16)]
+        self.layers = [Layer(w, h)] + [Layer(w // n, h // n) for n in (4, 4, 16, 16)] + [Layer(w, h, depth=True)]
         if self.cubes is None:
             # spread the cubes through the cycle so their explosions take turns
             s, self.cubes = self.settings, []
@@ -922,11 +920,11 @@ class Scene:
         for i, cube in enumerate(self.cubes):
             waves[i] = cube.wave(s)
         x, y, roll, zoom = map(float, self.now)
-        shared = dict(scale=(FOV / self.aspect * zoom, FOV * zoom), cam=(x, y), roll=(math.cos(roll), math.sin(roll)), time=self.time % 600, palette=palette, atlas=2)
+        shared = dict(scale=(FOV / self.aspect * zoom, FOV * zoom), cam=(x, y), roll=(math.cos(roll), math.sin(roll)), time=self.time % 600, palette=palette, atlas=2, blocks=3)
         a = math.radians(s["RainAngle"] + self.turned)
         flow = math.sin(a), -math.cos(a)
 
-        full, a1, a2, b1, b2 = self.layers
+        full, a1, a2, b1, b2, blocks = self.layers
         GL.glBindVertexArray(self.vao)
         GL.glEnable(GL.GL_DEPTH_TEST)
         GL.glDepthFunc(GL.GL_LESS)
@@ -934,15 +932,19 @@ class Scene:
         GL.glDisable(GL.GL_CULL_FACE)
         GL.glEnable(GL.GL_BLEND)
         GL.glBlendFunc(GL.GL_ONE, GL.GL_ONE)
-        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, full.fbo)
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, blocks.fbo)
         GL.glViewport(0, 0, full.w, full.h)
-        GL.glClearColor(0, 0, 0, 1)
-        GL.glClear(GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT)
+        GL.glClear(GL.GL_DEPTH_BUFFER_BIT)
+        bind(3, 0)
         bind(2, self.atlas)
         self.cube.use(**shared, glyphs=0, parts=1, glyphSize=GLYPH)
         for cube in self.cubes:
             cube.draw_box(self.cube, s)
-        GL.glDepthMask(GL.GL_FALSE)
+        GL.glDisable(GL.GL_DEPTH_TEST)
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, full.fbo)
+        GL.glClearColor(0, 0, 0, 1)
+        GL.glClear(GL.GL_COLOR_BUFFER_BIT)
+        bind(3, blocks.tex)
         if s["Rain"]:
             bind(1, self.columns.id)
             bind(0, self.letters.id)
@@ -953,8 +955,6 @@ class Scene:
         for cube in self.cubes:
             cube.draw(self.cube, s)
 
-        GL.glDepthMask(GL.GL_TRUE)
-        GL.glDisable(GL.GL_DEPTH_TEST)
         GL.glDisable(GL.GL_BLEND)
         if s["Glow"]:
             self.run(self.down, full, a1, 1 / full.w, 1 / full.h)
@@ -1099,6 +1099,7 @@ class SettingsWindow(Gtk.ApplicationWindow):
         p = self.page("Cubes")
         self.choice(p, "How they move", "CubeMove", CUBE_MOVES)
         self.sliders(p, CUBES)
+        self.check(p, "Cubes and flying pieces bounce off each other", "CubesCollide")
         self.check(p, "Cubes explode", "Explode")
         self.sliders(p, BLAST)
 

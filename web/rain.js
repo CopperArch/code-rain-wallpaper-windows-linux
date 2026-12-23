@@ -14,7 +14,7 @@ const SCHEMES = {
   "Neon": [[0xff2ec4, 0x2ef2ff, 0xb45cff, 0xff5ce1, 0x5c8cff, 0x5cfff0, 0x7a4dc9]],
   "Gold": [[0xffd23d, 0xffe68c, 0xfff3c4, 0xe8a82e, 0xffc44d, 0xf2cf7a, 0x9c7a32]],
 };
-const s = { scheme: "Original mix", angle: 0, speed: 100, amount: 100, cubes: 3, size1: 100, size2: 100, size3: 100, size4: 100, size5: 100, size6: 100, cubeMove: "Bounce", cubeSpeed: 100, explode: 24, power: 100, view: "Drift", viewSpeed: 100, glow: 100 };
+const s = { scheme: "Original mix", angle: 0, speed: 100, amount: 100, cubes: 3, size1: 100, size2: 100, size3: 100, size4: 100, size5: 100, size6: 100, cubeMove: "Bounce", cubeSpeed: 100, collide: 1, explode: 24, power: 100, view: "Drift", viewSpeed: 100, glow: 100 };
 const FIELDS = [
   ["scheme", "Colours", Object.keys(SCHEMES).map((n) => [n, n])],
   ["angle", "Rain direction", [["Down", 0], ["Up", 180], ["Left", 270], ["Right", 90], ["Diagonal", 45]]],
@@ -22,6 +22,7 @@ const FIELDS = [
   ["cubes", "Number of cubes", 0, 6],
   ...[1, 2, 3, 4, 5, 6].map((n) => [`size${n}`, `Size of cube ${n}`, 30, 200]),
   ["cubeMove", "Cube movement", [["Stay in place", "Still"], ["Bounce around", "Bounce"], ["Circle", "Circle"], ["Figure of eight", "Eight"]]],
+  ["collide", "When cubes meet", [["They bounce off", 1], ["They pass through", 0]]],
   ["cubeSpeed", "Cube speed", 0, 800], ["explode", "Seconds until they explode", 6, 60], ["power", "Explosion power", 10, 500],
   ["view", "Whole screen", [["Keep still", "Still"], ["Gentle drift", "Drift"], ["Move in a circle", "Circle"], ["Rock like a boat", "Sway"], ["Spin", "Spin"]]],
   ["viewSpeed", "Screen speed", 0, 800], ["glow", "Glow", 0, 400],
@@ -85,7 +86,7 @@ function program(vertex, fragment) {
   }
   gl.linkProgram(id);
   if (!gl.getProgramParameter(id, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(id));
-  const INTS = new Set(["src", "glowA", "glowB", "atlas", "letters", "columns", "glyphs", "parts", "textLen", "maxLen", "flash"]);
+  const INTS = new Set(["src", "glowA", "glowB", "atlas", "letters", "columns", "glyphs", "parts", "blocks", "textLen", "maxLen", "flash"]);
   return (values) => {
     gl.useProgram(id);
     for (const [name, v] of Object.entries(values)) {
@@ -120,19 +121,14 @@ function table() {
   } };
 }
 
-function layer(w, h, deep) {
+function layer(w, h, depth) {
   w = Math.max(1, w | 0); h = Math.max(1, h | 0);
-  const tex = texture(gl.LINEAR, gl.LINEAR), fbo = gl.createFramebuffer();
-  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.R11F_G11F_B10F, w, h);
+  const filter = depth ? gl.NEAREST : gl.LINEAR, tex = texture(filter, filter), fbo = gl.createFramebuffer();
+  gl.texStorage2D(gl.TEXTURE_2D, 1, depth ? gl.DEPTH_COMPONENT24 : gl.R11F_G11F_B10F, w, h);
   gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-  const depth = deep ? gl.createRenderbuffer() : null;
-  if (deep) {
-    gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
-    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
-  }
-  return { w, h, tex, fbo, free() { gl.deleteTexture(tex); gl.deleteRenderbuffer(depth); gl.deleteFramebuffer(fbo); } };
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, depth ? gl.DEPTH_ATTACHMENT : gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  if (depth) gl.drawBuffers([gl.NONE]);
+  return { w, h, tex, fbo, free() { gl.deleteTexture(tex); gl.deleteFramebuffer(fbo); } };
 }
 
 function drawAtlas() {
@@ -268,7 +264,7 @@ class Cube {
     }
     for (const cube of cubes) {
       const half = HALF * cube.size, cover = cube.cover(), block = half * cover + 0.12 * size, sides = cube.sides();
-      if (cover <= 0) continue;
+      if (cover <= 0 || !s.collide) continue;
       for (const part of this.parts) {
         const arm = part.place.map((v, i) => this.pos[i] + v * size - cube.pos[i]), inside = sides.map((way) => dot(arm, way)), far = inside.map(Math.abs), most = Math.max(...far);
         if (most >= block) continue;
@@ -313,7 +309,7 @@ class Cube {
     return { center: this.pos, axis: sin > 1e-5 ? [x / sin, y / sin, z / sin] : [0, 1, 0], angle: 2 * Math.atan2(sin, w), size: this.size };
   }
 
-  /// Draws the block that hides what is behind the cube. All cubes do this before anything else is drawn.
+  /// Draws the block that dims what is behind the cube. All cubes do this before anything else is drawn.
   drawBox(use) {
     const cover = this.cover();
     if (cover <= 0) return;
@@ -332,9 +328,9 @@ class Cube {
   }
 }
 
-/// Cubes are solid, so a crowd shrinks if the screen cannot hold it.
+/// Cubes that bounce off each other need space, so a crowd shrinks if the screen cannot hold it.
 function fit() {
-  if (s.cubes < 2) return 1;
+  if (s.cubes < 2 || !s.collide) return 1;
   let load = 0;
   for (let n = 1; n <= s.cubes; n++) load += (s[`size${n}`] / 100) ** 3;
   return 1 / Math.max(1, Math.cbrt(load / (8 * Math.max(0.4, Math.min(2, aspect)))));
@@ -373,9 +369,9 @@ function edgesInside(from, sides, other, axes, ends) {
   }
 }
 
-/// Cubes are solid, however they move: they knock each other away, and where they touch decides how the hit changes their spin.
+/// Solid cubes, however they move, knock each other away, and where they touch decides how the hit changes their spin.
 function collide(cubes, dt) {
-  const solid = cubes.filter((c) => c.age >= 0 && !c.exploded), most = 2 * (s.cubeSpeed / 100 * 1.2 + 2) * dt;
+  const solid = cubes.filter((c) => s.collide && c.age >= 0 && !c.exploded), most = 2 * (s.cubeSpeed / 100 * 1.2 + 2) * dt;
   solid.forEach((a, i) => solid.slice(i + 1).forEach((b) => {
     const p = a.sides(), q = b.sides(), hit = touch(b.pos.map((v, k) => v - a.pos[k]), p, q, HALF * a.size, HALF * b.size);
     if (!hit) return;
@@ -467,7 +463,7 @@ async function start() {
     if (canvas.width === w && canvas.height === h && layers.length) return;
     canvas.width = w; canvas.height = h; aspect = w / h;
     layers.forEach((l) => l.free());
-    layers = [layer(w, h, true), layer(w / 4, h / 4), layer(w / 4, h / 4), layer(w / 16, h / 16), layer(w / 16, h / 16)];
+    layers = [layer(w, h), layer(w / 4, h / 4), layer(w / 4, h / 4), layer(w / 16, h / 16), layer(w / 16, h / 16), layer(w, h, true)];
   }
   const run = (use, from, to, x, y) => {
     gl.bindFramebuffer(gl.FRAMEBUFFER, to.fbo); gl.viewport(0, 0, to.w, to.h); bind(0, from.tex);
@@ -501,21 +497,21 @@ async function start() {
     const themes = SCHEMES[s.scheme], waves = new Float32Array(24);
     cubes.forEach((c, i) => waves.set(c.wave(), i * 4));
     const palette = new Float32Array(Array.from({ length: 5 }, (_, t) => themes[t % themes.length].flatMap((c) => [...linear(c), 1])).flat());
-    const shared = { scale: [FOV / aspect, FOV], cam: [now[0], now[1]], roll: [Math.cos(now[2]), Math.sin(now[2])], time: time % 600, palette, atlas: 2 };
-    const a = s.angle * Math.PI / 180, flow = [Math.sin(a), -Math.cos(a)], [full, a1, a2, b1, b2] = layers;
+    const shared = { scale: [FOV / aspect, FOV], cam: [now[0], now[1]], roll: [Math.cos(now[2]), Math.sin(now[2])], time: time % 600, palette, atlas: 2, blocks: 3 };
+    const a = s.angle * Math.PI / 180, flow = [Math.sin(a), -Math.cos(a)], [full, a1, a2, b1, b2, blocks] = layers;
     gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, full.fbo); gl.viewport(0, 0, full.w, full.h);
-    gl.clearColor(0, 0, 0, 1); gl.enable(gl.DEPTH_TEST); gl.depthMask(true);
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, blocks.fbo); gl.viewport(0, 0, full.w, full.h);
+    gl.enable(gl.DEPTH_TEST); gl.clear(gl.DEPTH_BUFFER_BIT);
     bind(2, atlas); bind(1, null); bind(0, null);
     cube({ ...shared, glyphs: 0, parts: 1, glyphSize: GLYPH });
     cubes.forEach((c) => c.drawBox(cube));
-    gl.depthMask(false);
+    gl.disable(gl.DEPTH_TEST); gl.bindFramebuffer(gl.FRAMEBUFFER, full.fbo);
+    gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); bind(3, blocks.tex);
     bind(1, columns.id); bind(0, letters.id);
     rain({ ...shared, letters: 0, columns: 1, textLen, maxLen: MAX_LEN, waves, flowDir: flow, lane: [-flow[1], flow[0]], cellH: CELL, rowStep: rowStep(), halfRun, tilt: 0, rainGain: 1, lead: linear(0xe0ffed) });
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, fall.length * MAX_LEN);
     cubes.forEach((c) => c.draw(cube));
-    gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
     run(down, full, a1, 1 / full.w, 1 / full.h);
     run(blur, a1, a2, 1 / a1.w, 0); run(blur, a2, a1, 0, 1 / a1.h);
     run(down, a1, b1, 1 / a1.w, 1 / a1.h);
@@ -525,7 +521,7 @@ async function start() {
     final({ src: 0, glowA: 1, glowB: 2, back: linear(0x0e131a).map((v) => -Math.log(1 - v) / 1.5), seed: [rand(0, 50), rand(0, 50)], bright: 1, glow: s.glow / 100, edges: 1 });
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     // no picture may be bound for reading while the next frame draws into it
-    [0, 1, 2].forEach((i) => bind(i, null));
+    [0, 1, 2, 3].forEach((i) => bind(i, null));
   }
   buildForm(() => bursts++);
   requestAnimationFrame(frame);

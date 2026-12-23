@@ -137,6 +137,7 @@ sealed class SettingsWindow : Form
             ("Side to side", CubeMove.SideToSide), ("Up and down", CubeMove.UpDown), ("Wander", CubeMove.Wander),
         }, s => s.CubeMove, (s, v) => s.CubeMove = v);
         foreach (var s in Settings.CubeSliders) Slide(p, s);
+        Check(p, "Cubes and flying pieces bounce off each other", "CubesCollide", s => s.CubesCollide, (s, v) => s.CubesCollide = v);
         Check(p, "Cubes explode", "Explode", s => s.Explode, (s, v) => s.Explode = v);
         foreach (var s in Settings.BlastSliders) Slide(p, s);
     }

@@ -45,7 +45,6 @@ sealed class Gpu : IDisposable
     public readonly ID3D11SamplerState Sampler;
     public readonly ID3D11BlendState Additive;
     public readonly ID3D11RasterizerState NoCull;
-    public readonly ID3D11DepthStencilState Behind; // hidden by solid cubes, hides nothing itself
     public readonly int TextLen;
 
     public Gpu()
@@ -82,7 +81,6 @@ sealed class Gpu : IDisposable
             RenderTargetWriteMask = ColorWriteEnable.All,
         };
         Additive = Device.CreateBlendState(blend);
-        Behind = Device.CreateDepthStencilState(new DepthStencilDescription(true, DepthWriteMask.Zero, ComparisonFunction.Less));
         NoCull = Device.CreateRasterizerState(new RasterizerDescription(CullMode.None, FillMode.Solid) { DepthClipEnable = true });
 
         Atlas = BuildAtlas();
@@ -313,11 +311,11 @@ sealed class CodeCube : IDisposable
         place += Math.Clamp(inside - place, -12 * dt, 12 * dt);
     }
 
-    /// Cubes are solid, however they move: they knock each other away and set each other spinning.
+    /// Solid cubes, however they move, knock each other away and set each other spinning.
     public static void Collide(List<CodeCube> cubes, float dt, Settings s)
     {
         float most = 2 * ((float)s.CubeSpeed / 100 * 1.2f + 2) * dt;
-        for (int i = 0; i < cubes.Count; i++)
+        for (int i = 0; s.CubesCollide && i < cubes.Count; i++)
             for (int j = i + 1; j < cubes.Count; j++)
                 if (cubes[i].Solid && cubes[j].Solid && Body.Hit(cubes[i].body, cubes[j].body, most)) cubes[i].free = cubes[j].free = 0;
         foreach (var cube in cubes)
@@ -353,7 +351,7 @@ sealed class CodeCube : IDisposable
         float weight = body.Weight / Math.Max(1, all.Length);
         foreach (var cube in cubes)
         {
-            float block = cube.body.Half * cube.Cover(s);
+            float block = s.CubesCollide ? cube.body.Half * cube.Cover(s) : 0;
             if (block <= 0) continue;
             block += 0.12f * size;
             var into = Quaternion.Conjugate(cube.body.Turn);
@@ -400,7 +398,7 @@ sealed class CodeCube : IDisposable
         return new Vector4(body.Center.X / body.Center.Z * 14, body.Center.Y / body.Center.Z * 14, t * 3.5f, MathF.Exp(-t * 0.6f) * MathF.Min(2, (float)s.ExplodePower / 100));
     }
 
-    /// Draws the block that hides what is behind the cube. All cubes do this before anything else is drawn.
+    /// Draws the block that dims what is behind the cube. All cubes do this before anything else is drawn.
     public void DrawBox(Settings s)
     {
         if (age < 0) return;
@@ -456,6 +454,7 @@ sealed class Scene : IDisposable
     readonly float aspect;
     ID3D11Texture2D depth = null!;
     ID3D11DepthStencilView depthView = null!;
+    ID3D11ShaderResourceView blocks = null!;
     Target hdr = null!, a1 = null!, a2 = null!, b1 = null!, b2 = null!;
     readonly ID3D11Buffer frame, post;
     readonly List<CodeCube> cubes = new();
@@ -512,13 +511,14 @@ sealed class Scene : IDisposable
         detail = percent;
         int tw = w * percent / 100, th = h * percent / 100;
         hdr = Make(tw, th);
-        depth = gpu.Device.CreateTexture2D(new Texture2DDescription(Format.D32_Float, (uint)hdr.W, (uint)hdr.H, 1, 1, BindFlags.DepthStencil));
-        depthView = gpu.Device.CreateDepthStencilView(depth);
+        depth = gpu.Device.CreateTexture2D(new Texture2DDescription(Format.R32_Typeless, (uint)hdr.W, (uint)hdr.H, 1, 1, BindFlags.DepthStencil | BindFlags.ShaderResource));
+        depthView = gpu.Device.CreateDepthStencilView(depth, new DepthStencilViewDescription(DepthStencilViewDimension.Texture2D, Format.D32_Float));
+        blocks = gpu.Device.CreateShaderResourceView(depth, new ShaderResourceViewDescription(ShaderResourceViewDimension.Texture2D, Format.R32_Float, 0, 1));
         a1 = Make(tw / 4, th / 4); a2 = Make(tw / 4, th / 4);
         b1 = Make(tw / 16, th / 16); b2 = Make(tw / 16, th / 16);
     }
 
-    void FreeTargets() { depthView.Dispose(); depth.Dispose(); hdr.Dispose(); a1.Dispose(); a2.Dispose(); b1.Dispose(); b2.Dispose(); }
+    void FreeTargets() { blocks.Dispose(); depthView.Dispose(); depth.Dispose(); hdr.Dispose(); a1.Dispose(); a2.Dispose(); b1.Dispose(); b2.Dispose(); }
 
     static float RowStep(float cell, double degrees)
     {
@@ -689,7 +689,6 @@ sealed class Scene : IDisposable
         c.PSSetSampler(0, gpu.Sampler);
         c.OMSetBlendState(gpu.Additive);
         Begin(hdr.Rtv, hdr.W, hdr.H);
-        c.OMSetRenderTargets(hdr.Rtv, depthView);
         c.ClearRenderTargetView(hdr.Rtv, new Color4(0, 0, 0, 1));
         c.ClearDepthStencilView(depthView, DepthStencilClearFlags.Depth, 1, 0);
         c.IASetPrimitiveTopology(PrimitiveTopology.TriangleStrip);
@@ -697,10 +696,13 @@ sealed class Scene : IDisposable
         c.VSSetShaderResource(1, gpu.Text);
         c.VSSetShaderResource(2, columnView!);
         c.PSSetShaderResource(3, gpu.Atlas);
-        c.PSSetShader(gpu.GlyphPS);
-        c.OMSetDepthStencilState(null);
+        c.PSUnsetShaderResource(5);
+        c.OMSetRenderTargets((ID3D11RenderTargetView)null!, depthView);
+        c.PSSetShader(null);
         foreach (var cube in cubes) cube.DrawBox(s);
-        c.OMSetDepthStencilState(gpu.Behind);
+        c.OMSetRenderTargets(hdr.Rtv);
+        c.PSSetShaderResource(5, blocks);
+        c.PSSetShader(gpu.GlyphPS);
         c.VSSetShader(gpu.RainVS);
         if (s.Rain) c.DrawInstanced(4, (uint)(columns.Length * maxLen), 0, 0);
         foreach (var cube in cubes) cube.Draw();

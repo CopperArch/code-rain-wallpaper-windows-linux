@@ -22,7 +22,7 @@ blows apart and drifts away. You can change nearly everything about it.
 ## What you can change
 
 - **Rain:** direction (up, down, left, right or any angle), speed, amount, trail length, letter size and brightness.
-- **Cubes:** how many, the size of each one, how fast they spin, and how they move: bounce, circle, figure of eight, wander and more. They come towards you and grow, then go away and shrink. They are solid: when two meet, where and how hard they hit decides which way each one flies and how it spins.
+- **Cubes:** how many, the size of each one, how fast they spin, and how they move: bounce, circle, figure of eight, wander and more. They come towards you and grow, then go away and shrink. They are solid: when two meet, where and how hard they hit decides which way each one flies and how it spins. You can also let them pass through each other.
 - **Explosions:** how long until a cube explodes, how powerful it is, how long the pieces float, or no explosions at all. The pieces bounce off the other cubes.
 - **Whole screen:** drift, circle, side to side, up and down, spin, rock or zoom, at any speed.
 - **Colours:** eight ready-made sets, or pick every colour yourself. Colours can also change over time.

@@ -40,6 +40,7 @@ sealed class Settings
     public double CubeSpeed { get; set; } = 100;
     public double CubeRange { get; set; } = 80;
     public double BuildTime { get; set; } = 10;
+    public bool CubesCollide { get; set; } = true;
     public bool Explode { get; set; } = true;
     public double ExplodeAfter { get; set; } = 24;
     public double ExplodePower { get; set; } = 100;
@@ -79,12 +80,12 @@ sealed class Settings
         return (float)Math.Clamp(CubeSize * own / 10000, 0.15, 2.5);
     }
 
-    /// Cubes are solid, so a crowd gets more room to move in and shrinks if the screen still cannot hold it.
+    /// Cubes that bounce off each other need space, so a crowd gets more room to move in and shrinks if the screen still cannot hold it.
     public (float Scale, float Range) Fit(float aspect)
     {
         float range = (float)CubeRange / 100, load = 0;
         int count = (int)CubeCount;
-        if (count < 2) return (1, range);
+        if (count < 2 || !CubesCollide) return (1, range);
         for (int i = 0; i < count; i++) load += MathF.Pow(SizeOf(i), 3);
         load = MathF.Cbrt(load / (8 * Math.Clamp(aspect, 0.4f, 2)));
         return (1 / Math.Max(1, load), Math.Max(range, Math.Min(1, load)));

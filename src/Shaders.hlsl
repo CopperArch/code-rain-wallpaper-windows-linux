@@ -23,6 +23,7 @@ StructuredBuffer<uint> text : register(t1);
 StructuredBuffer<Column> columns : register(t2);
 StructuredBuffer<float4> parts : register(t4); // after the blast: where each part is, and how far it has tumbled
 Texture2D atlas : register(t3);
+Texture2D<float> blocks : register(t5); // how far away the nearest cube is
 SamplerState samp : register(s0);
 
 struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; float3 col : COLOR0; nointerpolation uint kind : KIND; };
@@ -113,7 +114,7 @@ V VSCube(uint v : SV_VertexID, uint id : SV_InstanceID) {
     return o;
 }
 
-// The inside of a cube: drawn first and unseen, it hides whatever is behind.
+// The inside of a cube: drawn first and unseen, it dims whatever is behind like tinted glass.
 V VSBox(uint v : SV_VertexID) {
     if (cover <= 0) return hidden();
     uint bit = 1u << v;
@@ -133,6 +134,7 @@ V VSFlash(uint v : SV_VertexID) {
 }
 
 float4 PSGlyph(V i) : SV_Target {
+    i.col *= i.pos.z > blocks[uint2(i.pos.xy)] ? 0.7 : 1;
     if (i.kind == 1) { float r = saturate(1 - length(i.uv)); return float4(i.col * r * r * r, 1); }
     return float4(i.col * atlas.Sample(samp, i.uv).r, 1);
 }

@@ -1,8 +1,7 @@
 // Browser demo of Code Rain. The shaders are the Linux wallpaper's own; this file does the moving parts.
 const FOV = 2.4142, LAYERS = [[17, 0.75], [23, 0.5], [31, 0.32]], ROWS = 18, COLS = 32, HALF = 2.15, TAU = Math.PI * 2;
 const GLYPH = [2 * HALF / COLS, 2 * HALF / ROWS];
-const FACE_R = [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [1, 0, 0], [1, 0, 0]];
-const FACE_U = [[0, 1, 0], [0, 1, 0], [0, 1, 0], [0, 1, 0], [0, 0, 1], [0, 0, -1]];
+const SHAPES = ["Cube", "Oblong", "Cone", "Hexagon", "Cylinder", "Pyramid"];
 const SCHEMES = {
   "Original mix": [
     [0xff4fa3, 0x3de8ff, 0xffe14d, 0xff9d4d, 0xb48cff, 0x7dffb0, 0x5fb8a0], [0x4d9dff, 0x4dffd2, 0xf6ff7a, 0xff8a5c, 0xc8ff6b, 0x9adcff, 0x6c93c7],
@@ -14,13 +13,15 @@ const SCHEMES = {
   "Neon": [[0xff2ec4, 0x2ef2ff, 0xb45cff, 0xff5ce1, 0x5c8cff, 0x5cfff0, 0x7a4dc9]],
   "Gold": [[0xffd23d, 0xffe68c, 0xfff3c4, 0xe8a82e, 0xffc44d, 0xf2cf7a, 0x9c7a32]],
 };
-const s = { scheme: "Original mix", angle: 0, speed: 100, amount: 100, cubes: 3, size1: 100, size2: 100, size3: 100, size4: 100, size5: 100, size6: 100, cubeMove: "Bounce", cubeSpeed: 100, collide: 1, explode: 24, power: 100, view: "Drift", viewSpeed: 100, glow: 100 };
+const s = { scheme: "Original mix", angle: 0, speed: 100, amount: 100, wave: 100, waveClose: 70, waveSpeed: 100, ripple: 100, rippleEvery: 20, cubes: 3, size1: 100, size2: 100, size3: 100, size4: 100, size5: 100, size6: 100, shape1: "Cube", shape2: "Cylinder", shape3: "Pyramid", shape4: "Oblong", shape5: "Cone", shape6: "Hexagon", cubeMove: "Bounce", cubeSpeed: 100, collide: 1, explode: 24, power: 100, view: "Drift", viewSpeed: 100, glow: 100 };
 const FIELDS = [
   ["scheme", "Colours", Object.keys(SCHEMES).map((n) => [n, n])],
   ["angle", "Rain direction", [["Down", 0], ["Up", 180], ["Left", 270], ["Right", 90], ["Diagonal", 45]]],
   ["speed", "Rain speed", 0, 500], ["amount", "Rain amount", 5, 250],
+  ["wave", "Wave strength", 0, 200], ["waveClose", "How close waves come", 0, 100], ["waveSpeed", "Wave speed", 0, 500],
+  ["ripple", "Ripple strength", 0, 200], ["rippleEvery", "Seconds between ripples (0 = never)", 0, 120],
   ["cubes", "Number of cubes", 0, 6],
-  ...[1, 2, 3, 4, 5, 6].map((n) => [`size${n}`, `Size of cube ${n}`, 30, 200]),
+  ...[1, 2, 3, 4, 5, 6].flatMap((n) => [[`size${n}`, `Size of cube ${n}`, 30, 200], [`shape${n}`, `Shape of cube ${n}`, SHAPES.map((name) => [name, name])]]),
   ["cubeMove", "Cube movement", [["Stay in place", "Still"], ["Bounce around", "Bounce"], ["Circle", "Circle"], ["Figure of eight", "Eight"]]],
   ["collide", "When cubes meet", [["They bounce off", 1], ["They pass through", 0]]],
   ["cubeSpeed", "Cube speed", 0, 800], ["explode", "Seconds until they explode", 6, 60], ["power", "Explosion power", 10, 500],
@@ -28,7 +29,7 @@ const FIELDS = [
   ["viewSpeed", "Screen speed", 0, 800], ["glow", "Glow", 0, 400],
 ];
 // the part of each range that looks good, which random picks from
-const GOOD = { speed: [30, 350], amount: [40, 200], cubes: [1, 6], ...Object.fromEntries([1, 2, 3, 4, 5, 6].map((n) => [`size${n}`, [40, 180]])), cubeSpeed: [30, 400], explode: [8, 60], power: [50, 400], viewSpeed: [20, 250], glow: [50, 250] };
+const GOOD = { speed: [30, 350], amount: [40, 200], wave: [30, 180], waveClose: [20, 90], waveSpeed: [40, 250], ripple: [40, 180], rippleEvery: [4, 40], cubes: [1, 6], ...Object.fromEntries([1, 2, 3, 4, 5, 6].map((n) => [`size${n}`, [40, 180]])), cubeSpeed: [30, 400], explode: [8, 60], power: [50, 400], viewSpeed: [20, 250], glow: [50, 250] };
 const EVERY = 15, randomised = new Set();
 const FLOAT_TIME = 25, BUILD = 5;
 const rand = (a = 0, b = 1) => a + Math.random() * (b - a), pick = (list) => list[Math.floor(Math.random() * list.length)];
@@ -86,7 +87,7 @@ function program(vertex, fragment) {
   }
   gl.linkProgram(id);
   if (!gl.getProgramParameter(id, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(id));
-  const INTS = new Set(["src", "glowA", "glowB", "atlas", "letters", "columns", "glyphs", "parts", "blocks", "textLen", "maxLen", "flash"]);
+  const INTS = new Set(["src", "glowA", "glowB", "atlas", "letters", "columns", "glyphs", "parts", "solid", "blocks", "textLen", "maxLen", "flash"]);
   return (values) => {
     gl.useProgram(id);
     for (const [name, v] of Object.entries(values)) {
@@ -149,27 +150,125 @@ function drawAtlas() {
 // ---- moving parts ----
 let aspect = 1;
 
+/// The surface the rain runs over. Waves swell towards you, and every blast or ripple sends a ring across it. scene.glsl draws the same surface.
+const sea = {
+  rings: [], phase: 0, wait: 0, still: 28,
+  front: () => 16 - 12 * s.waveClose / 100,
+  moves() { return s.wave > 0 || (s.ripple > 0 && this.rings.length > 0); },
+  step(dt) {
+    this.phase = (this.phase + dt * s.waveSpeed / 100) % (20 * Math.PI); // the waves repeat after this, so the numbers stay small
+    this.rings.forEach((r) => { r.age += dt; });
+    this.rings = this.rings.filter((r) => r.age < 9);
+    this.wait += dt;
+    if (s.rippleEvery && this.wait >= s.rippleEvery) { this.wait = 0; this.ring(rand(-5, 5) * aspect, rand(-5, 5), 1); }
+  },
+  ring(x, y, power) { this.rings = [...this.rings.slice(-5), { x, y, power, age: 0 }]; },
+  /// Where each ring started, how wide it is now and how strong it still is.
+  now() { return this.rings.map((r) => [r.x, r.y, r.age * 4.2, r.power * Math.exp(-r.age * 0.6)]); },
+  lift(x, y) {
+    const t = this.phase, { sin } = Math;
+    const swell = 0.5 + 0.34 * sin(x * 0.30 + y * 0.13 - t * 0.9) + 0.09 * sin(y * 0.26 - x * 0.17 - t * 0.6 + 1.7) + 0.07 * sin(x * 0.08 - y * 0.41 - t * 1.1 + 4);
+    const lift = this.now().reduce((sum, [a, b, radius, power]) => {
+      const off = Math.hypot(x - a, y - b) - radius;
+      return sum + s.ripple / 100 * power * 0.45 * Math.exp(-off * off / 2.5) * Math.cos(off * 1.2);
+    }, Math.tanh(2 * s.wave / 100 * swell ** 3));
+    return Math.max(-0.15, Math.min(1, lift));
+  },
+  /// How far off the surface is behind a point.
+  depth(x, y) {
+    // the shader draws a crest together, so what is seen here started a little further out
+    const drop = this.front() - this.still, together = 1 + drop * this.lift(x, y) / this.still * 0.35;
+    return this.still + drop * this.lift(x / together, y / together);
+  },
+};
+
+/// What a cube looks like and how it bumps into things. Every shape is a ring of corners joined to another ring, or to a point, above it.
+/// Sizes are measured in half cubes, from the centre of the weight.
+class Shape {
+  constructor(n, bottom, top, low, high, stretch = 1) {
+    const ring = Array.from({ length: n }, (_, k) => k), next = (k) => (k + 1) % n, unit = (v) => v.map((x) => x / Math.hypot(...v));
+    const around = (r, y) => ring.map((k) => { const a = TAU * (k + 0.5) / n; return [Math.sin(a) * r * stretch, y, Math.cos(a) * r]; });
+    this.corners = [...around(bottom, low), ...(top ? around(top, high) : [[0, high, 0]])];
+    const minus = (a, b) => a.map((v, i) => v - b[i]);
+    this.sides = [...ring.map((k) => top ? [k, next(k), n + next(k), n + k] : [k, next(k), n]), ring, ...(top ? [ring.map((k) => n + k)] : [])].map((ids) => {
+      const corners = ids.map((id) => this.corners[id]), [a, b, c] = corners;
+      let out = unit(cross(minus(b, a), minus(c, a)));
+      if (dot(out, a) < 0) out = out.map((v) => -v);
+      const up = Math.abs(out[1]) > 0.9 ? [0, 0, Math.sign(out[1])] : unit([0, 1, 0].map((v, i) => v - out[i] * out[1]));
+      return { out, far: dot(out, a), right: cross(out, up), up, corners };
+    });
+    this.edges = ring.flatMap((k) => top ? [[k, next(k)], [k, n + k], [n + k, n + next(k)]] : [[k, next(k)], [k, n]]).map((e) => e.map((id) => this.corners[id]));
+    const different = (ways) => ways.reduce((kept, way) => kept.some((k) => Math.abs(dot(k, way)) > 0.9999) ? kept : [...kept, way], []);
+    this.sideWays = different(this.sides.map((side) => side.out));
+    this.edgeWays = different(this.edges.map(([a, b]) => unit(minus(b, a))));
+    this.radius = Math.max(...this.corners.map((c) => Math.hypot(...c)));
+    this.bulk = n * Math.sin(TAU / n) * stretch * (high - low) * (bottom * bottom + bottom * top + top * top) / 48; // weight compared with a cube
+    const rows = this.sides.map(Shape.lines);
+    // on a round shape the lines run right round it; otherwise each side has its own text
+    this.text = n > 8 ? [rows[0].map((_, r) => [...ring].reverse().flatMap((k) => rows[k][r])), ...rows.slice(n)] : rows;
+    // for the shaders: which way each side's text runs and stands, then from 64 the shape as triangles
+    const texels = this.sides.flatMap((side) => [...side.right, 0, ...side.up, 0]);
+    while (texels.length < 256) texels.push(0);
+    for (const { corners } of this.sides) for (let i = 2; i < corners.length; i++) for (const c of [corners[0], corners[i - 1], corners[i]]) texels.push(...c, 0);
+    this.count = texels.length / 4 - 64;
+    this.table = table();
+    this.table.fill(texels);
+  }
+
+  /// Places for as many letters as fit on a side, line by line.
+  static lines(side, number) {
+    const wide = 2 / COLS, tall = 2 / ROWS, points = side.corners.map((c) => [dot(c, side.right), dot(c, side.up)]);
+    const ys = points.map((p) => p[1]), high = Math.max(...ys), height = high - Math.min(...ys), count = Math.floor(height / tall + 0.01);
+    const span = (y) => {
+      const xs = points.flatMap(([ax, ay], i) => {
+        const [bx, by] = points[(i + 1) % points.length];
+        return Math.abs(ay - by) < 1e-4 || y < Math.min(ay, by) - 1e-4 || y > Math.max(ay, by) + 1e-4 ? [] : [ax + (bx - ax) * (y - ay) / (by - ay)];
+      });
+      return [Math.min(...xs), Math.max(...xs)];
+    };
+    return Array.from({ length: count }, (_, row) => {
+      const y = high - (height - count * tall) / 2 - (row + 0.5) * tall, above = span(y + tall / 2), below = span(y - tall / 2);
+      const left = Math.max(above[0], below[0]), right = Math.min(above[1], below[1]), fit = Math.max(0, Math.floor((right - left) / wide + 0.01));
+      return Array.from({ length: fit }, (_, i) => {
+        const x = (left + right) / 2 + (i + 0.5 - fit / 2) * wide;
+        return { at: side.out.map((v, k) => (v * side.far + side.up[k] * y + side.right[k] * x) * HALF), side: number };
+      });
+    });
+  }
+}
+const solids = gl && Object.fromEntries([[4, 1.41422, 1.41422, -1, 1], [4, 1.0225, 1.0225, -0.723, 0.723, 1.946], [16, 1.2, 0, -0.575, 1.725],
+  [6, 1.2, 1.2, -0.95, 0.95], [16, 0.962, 0.962, -1.1, 1.1], [4, 1.556, 0, -0.525, 1.575]].map((sizes, i) => [SHAPES[i], new Shape(...sizes)]));
+
 class Cube {
-  constructor(age) { this.table = table(); this.places = table(); this.age = age; this.travel = 0; this.reset(); }
+  constructor(age, slot) { this.kind = s[`shape${slot + 1}`]; this.table = table(); this.places = table(); this.age = age; this.travel = 0; this.reset(); }
 
   reset() {
     this.home = [rand(-0.7, 0.7), rand(-1.3, 1.3), rand(15, 18.5)]; // a little out of line, so a row of cubes looks natural
     const a = [rand(-0.6, 0.6), pick([-1, 1]), rand(-0.35, 0.35)], len = Math.hypot(...a), way = [0.5, 0.4, 0.4].map((v) => rand(v, v + 0.4) * pick([-1, 1]));
     this.omega = rand(0.2, 0.32); this.spin = a.map((v) => v / len * this.omega); this.turn = [0, 0, 0, 1];
-    this.exploded = this.placed = false; this.free = 99; this.pos = [...this.home]; this.vel = [0, 0, 0];
+    this.exploded = this.placed = false; this.free = this.nearest = 99; this.squeezed = 0; this.pos = [...this.home]; this.vel = [0, 0, 0];
     this.heading = way.map((v) => v / Math.hypot(...way));
+    this.write();
+  }
+
+  /// Covers its sides with new code.
+  write() {
     const data = [];
+    this.shape = solids[this.kind];
     this.parts = [];
-    for (let face = 0; face < 6; face++) {
-      const R = FACE_R[face], U = FACE_U[face], N = cross(U, R), cells = take(ROWS * COLS);
-      for (let row = 0; row < ROWS; row++) for (let col = 0; col < COLS;) {
-        // each word is one rigid fragment, so it stays readable as it floats away
-        const cell = (c) => cells[row * COLS + c], at = (c) => [0, 1, 2].map((i) => N[i] * HALF + R[i] * ((c + 0.5) * GLYPH[0] - HALF) + U[i] * (HALF - (row + 0.5) * GLYPH[1]));
-        let end = col;
-        while (end < COLS && cell(end)[1] === cell(col)[1]) end++;
-        const middle = at((col + end - 1) / 2), rnd = [rand(), rand(), rand(), rand()];
-        for (; col < end; col++) if ((cell(col)[0] & 255) !== 32) data.push(...at(col), cell(col)[0], ...middle, face + 8 * this.parts.length, ...rnd);
-        this.parts.push({ from: middle, rnd });
+    for (const block of this.shape.text) {
+      const code = take(block.reduce((sum, line) => sum + line.length, 0));
+      let first = 0;
+      for (const line of block) {
+        for (let i = 0; i < line.length;) {
+          // each word is one rigid fragment, so it stays readable as it floats away
+          let end = i;
+          while (end < line.length && code[first + end][1] === code[first + i][1]) end++;
+          const word = line.slice(i, end), middle = [0, 1, 2].map((k) => word.reduce((sum, cell) => sum + cell.at[k], 0) / word.length), rnd = [rand(), rand(), rand(), rand()];
+          for (; i < end; i++) if ((code[first + i][0] & 255) !== 32) data.push(...line[i].at, code[first + i][0], ...middle, line[i].side + 32 * this.parts.length, ...rnd);
+          this.parts.push({ from: middle, rnd });
+        }
+        first += line.length;
       }
     }
     this.count = data.length / 12;
@@ -180,11 +279,12 @@ class Cube {
   step(dt, slot, burst) {
     this.age += dt;
     this.size = s[`size${slot + 1}`] / 100 * fit();
+    if (!this.exploded && this.kind !== s[`shape${slot + 1}`]) { this.kind = s[`shape${slot + 1}`]; this.write(); }
     if (this.age < 0) return;
     if (this.exploded) {
       this.pos = this.pos.map((p, i) => p + this.vel[i] * dt);
       this.vel = this.vel.map((v) => v * Math.exp(-dt * 0.5));
-      if (this.age > this.blast + FLOAT_TIME) { this.age = 0; this.reset(); }
+      if (this.age > this.blast + FLOAT_TIME) { this.age = 0; this.kind = s[`shape${slot + 1}`]; this.reset(); }
       return;
     }
     this.rotate(dt);
@@ -207,8 +307,32 @@ class Cube {
       this.pos = this.pos.map((p, i) => p + this.vel[i] * dt);
       this.stay(dt, near, far);
     }
-    if (this.age >= s.explode || (burst && this.age >= BUILD)) { this.exploded = true; this.blast = this.age; this.burst(); }
+    const crushed = this.ride(dt);
+    if (this.age >= s.explode || ((burst || crushed) && this.age >= BUILD)) { sea.ring(this.pos[0], this.pos[1], Math.min(2, s.power / 100)); this.exploded = true; this.blast = this.age; this.burst(); }
   }
+
+  /// A wave lifts the corners it gets under, which also tips the cube over. True once it has been squeezed against the screen.
+  ride(dt) {
+    const half = HALF * this.size, wall = this.wall();
+    let lifted = false, deepest = 0;
+    for (const [x, y] of sea.moves() ? [[-1, -1], [1, -1], [-1, 1], [1, 1]] : []) {
+      const arm = [x, y, 1].map((v) => v * 0.45 * half), under = this.pos[2] + half - sea.depth(this.pos[0] + arm[0], this.pos[1] + arm[1]);
+      deepest = Math.max(deepest, under);
+      const push = 18 * Math.min(under, 3) + 5 * this.vel[2];
+      if (under <= 0 || push <= 0) continue;
+      lifted = true;
+      this.vel[2] -= push * dt / 4;
+      const twist = cross(arm, [0, 0, -push * dt / 4]);
+      this.spin = this.spin.map((v, i) => v + twist[i] * 1.5 / half ** 2);
+    }
+    // it may come nearer than on its own path while a wave carries it, and backs off slowly afterwards
+    this.nearest = lifted ? wall : this.nearest + 3 * dt;
+    this.squeezed = lifted && deepest > 0.5 && this.pos[2] < wall + 0.4 ? this.squeezed + dt : 0;
+    return this.squeezed > 0.1;
+  }
+
+  /// The nearest it can get to the screen.
+  wall() { return 4.5 + 3 * this.size; }
 
   /// How far a cube may go to the sides at a given distance.
   room(z) { return [z / FOV * aspect, z / FOV].map((v) => Math.max(0, v - 2.7 * this.size) * 0.9); }
@@ -234,6 +358,11 @@ class Cube {
 
   stay(dt, near, far) {
     const [x, y] = this.room(Math.max(near, Math.min(far, this.pos[2])));
+    if (this.pos[2] < near) { // carried by a wave: stay in sight
+      const pull = (near - this.pos[2]) * 0.3 * dt;
+      this.vel[0] -= this.pos[0] * pull; this.vel[1] -= this.pos[1] * pull;
+      near = Math.min(near, Math.max(this.nearest, this.wall()));
+    }
     [[-x, x], [-y, y], [near, far]].forEach(([low, high], i) => {
       const p = this.pos[i];
       if (p >= low && p <= high) return;
@@ -257,33 +386,39 @@ class Cube {
 
   /// Moves the parts. They bounce off cubes that are still whole, and push them a little.
   scatter(cubes, dt) {
-    const slow = Math.exp(-dt * 1.3), size = this.size, weight = (HALF * size) ** 3 / this.parts.length;
+    const slow = Math.exp(-dt * 1.3), size = this.size, weight = this.weight() / this.parts.length;
     for (const part of this.parts) {
       for (let i = 0; i < 3; i++) { part.place[i] += (part.drift[i] + part.rush[i]) * dt; part.rush[i] *= slow; }
       part.turned += part.rate * dt;
     }
     for (const cube of cubes) {
-      const half = HALF * cube.size, cover = cube.cover(), block = half * cover + 0.12 * size, sides = cube.sides();
+      const cover = cube.cover(), block = HALF * cube.size * cover, skin = 0.12 * size, reach = cube.shape.radius * block + 2 * skin;
       if (cover <= 0 || !s.collide) continue;
+      const sides = cube.sides(), mass = cube.weight(), walls = cube.shape.sides.map((side) => ({ out: world(side.out, sides), far: side.far * block }));
       for (const part of this.parts) {
-        const arm = part.place.map((v, i) => this.pos[i] + v * size - cube.pos[i]), inside = sides.map((way) => dot(arm, way)), far = inside.map(Math.abs), most = Math.max(...far);
-        if (most >= block) continue;
-        const side = far.indexOf(most), normal = sides[side].map((v) => inside[side] < 0 ? -v : v), out = Math.min(block - most, 10 * dt) / size;
-        const turning = cross(cube.spin, arm), closing = dot(normal, normal.map((_, i) => this.vel[i] + (part.drift[i] + part.rush[i]) * size - cube.vel[i] - turning[i]));
+        const arm = part.place.map((v, i) => this.pos[i] + v * size - cube.pos[i]), off = dot(arm, arm);
+        if (off > reach * reach) continue;
+        // it leaves through the side it is nearest to
+        let gap = -Infinity, normal;
+        for (const wall of walls) { const g = dot(arm, wall.out) - wall.far; if (g > gap) { gap = g; normal = wall.out; } }
+        if (gap >= skin) continue;
+        const out = Math.min(skin - gap, 10 * dt) / size, turning = cross(cube.spin, arm), closing = dot(normal, normal.map((_, i) => this.vel[i] + (part.drift[i] + part.rush[i]) * size - cube.vel[i] - turning[i]));
         for (let i = 0; i < 3; i++) part.place[i] += normal[i] * out;
         if (closing >= 0) continue;
         const back = Math.max(0, -1.6 * dot(part.rush, normal)), push = normal.map((v) => v * 1.6 * closing * weight), twist = cross(arm, push);
         for (let i = 0; i < 3; i++) {
           part.rush[i] += normal[i] * back;
           part.drift[i] += normal[i] * (-1.6 * closing / size - back);
-          cube.vel[i] += push[i] / half ** 3;
-          cube.spin[i] += twist[i] * 1.5 / half ** 5;
+          cube.vel[i] += push[i] / mass;
+          cube.spin[i] += twist[i] * 1.5 / (mass * (HALF * cube.size) ** 2);
         }
         part.rate = Math.min(3, Math.abs(part.rate) - 0.5 * closing) * (part.rate < 0 ? 1 : -1);
       }
     }
     this.places.fill(this.parts.flatMap((part) => [...part.place, part.turned]));
   }
+
+  weight() { return (HALF * this.size) ** 3 * this.shape.bulk; }
 
   /// How much of the solid block inside is there: it grows as the code settles and is gone after the blast.
   cover() {
@@ -298,13 +433,8 @@ class Cube {
     return [[1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w)], [2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w)], [2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y)]];
   }
 
-  wave() {
-    const t = this.age - this.blast;
-    return this.exploded ? [this.pos[0] / this.pos[2] * 14, this.pos[1] / this.pos[2] * 14, t * 3.5, Math.exp(-t * 0.6) * Math.min(2, s.power / 100)] : [0, 0, 0, 0];
-  }
-
   /// Where it is and how it is turned, for the shaders.
-  shape() {
+  where() {
     const [x, y, z, w] = this.turn, sin = Math.hypot(x, y, z);
     return { center: this.pos, axis: sin > 1e-5 ? [x / sin, y / sin, z / sin] : [0, 1, 0], angle: 2 * Math.atan2(sin, w), size: this.size };
   }
@@ -313,15 +443,16 @@ class Cube {
   drawBox(use) {
     const cover = this.cover();
     if (cover <= 0) return;
-    use({ ...this.shape(), cover, flash: 2 });
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 14);
+    bind(4, this.shape.table.id);
+    use({ ...this.where(), cover, flash: 2 });
+    gl.drawArrays(gl.TRIANGLES, 0, this.shape.count);
   }
 
   draw(use) {
     if (this.age < 0) return;
     const blast = this.exploded ? this.blast : s.explode;
-    bind(1, this.places.id); bind(0, this.table.id);
-    use({ ...this.shape(), age: this.age, explodeAt: blast, lifeEnd: blast + FLOAT_TIME, power: s.power / 100, build: BUILD, fade: 7, flash: 1 });
+    bind(1, this.places.id); bind(4, this.shape.table.id); bind(0, this.table.id);
+    use({ ...this.where(), age: this.age, explodeAt: blast, lifeEnd: blast + FLOAT_TIME, power: s.power / 100, build: BUILD, fade: 7, flash: 1 });
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, 1);
     use({ flash: 0 });
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.count);
@@ -336,34 +467,49 @@ function fit() {
   return 1 / Math.max(1, Math.cbrt(load / (8 * Math.max(0.4, Math.min(2, aspect)))));
 }
 
+/// A direction of the shape itself, turned the way the cube is.
+const world = (v, sides) => [0, 1, 2].map((i) => v[0] * sides[0][i] + v[1] * sides[1][i] + v[2] * sides[2][i]);
+const placed = (cube, sides) => (v) => world(v, sides).map((x, i) => cube.pos[i] + x * HALF * cube.size);
+
 /// Whether two turned cubes touch: the direction from a to b and how far they are inside each other.
-function touch(between, a, b, halfA, halfB) {
-  if (dot(between, between) > 3 * (halfA + halfB) ** 2) return null; // corners cannot reach
-  let best = null;
-  // two boxes are apart exactly when one of these 15 directions shows a gap
-  for (const way of [...a, ...b, ...a.flatMap((p) => b.map((q) => cross(p, q)))]) {
-    const length = Math.hypot(...way);
-    if (length < 0.01) continue; // parallel edges say nothing new
-    const w = way.map((v) => v / length), along = dot(between, w), sum = (list) => list.reduce((t, v) => t + Math.abs(dot(w, v)), 0);
-    const depth = sum(a) * halfA + sum(b) * halfB - Math.abs(along);
-    if (depth <= 0) return null;
-    if (!best || depth < best.depth) best = { depth, way: along < 0 ? w.map((v) => -v) : w };
+function touch(a, p, b, q) {
+  const between = b.pos.map((v, k) => v - a.pos[k]);
+  if (Math.hypot(...between) > HALF * (a.shape.radius * a.size + b.shape.radius * b.size)) return null; // corners cannot reach
+  const cornersA = a.shape.corners.map(placed(a, p)), cornersB = b.shape.corners.map(placed(b, q)), edgesB = b.shape.edgeWays.map((v) => world(v, q));
+  let depth = Infinity, way = null;
+  /// False if there is a gap in this direction; otherwise keeps the direction with the least overlap.
+  const overlap = (x, y, z) => {
+    let lowA = Infinity, highA = -Infinity, lowB = Infinity, highB = -Infinity;
+    for (const c of cornersA) { const at = c[0] * x + c[1] * y + c[2] * z; if (at < lowA) lowA = at; if (at > highA) highA = at; }
+    for (const c of cornersB) { const at = c[0] * x + c[1] * y + c[2] * z; if (at < lowB) lowB = at; if (at > highB) highB = at; }
+    const ahead = highA - lowB, behind = highB - lowA, inside = Math.min(ahead, behind);
+    if (inside > 0 && inside < depth) { depth = inside; way = ahead <= behind ? [x, y, z] : [-x, -y, -z]; }
+    return inside > 0;
+  };
+  // two solid shapes are apart exactly when a direction one of their sides faces, or one square to an edge of both, shows a gap
+  for (const v of a.shape.sideWays) if (!overlap(...world(v, p))) return null;
+  for (const v of b.shape.sideWays) if (!overlap(...world(v, q))) return null;
+  for (const v of a.shape.edgeWays) {
+    const edge = world(v, p);
+    for (const other of edgesB) {
+      const [x, y, z] = cross(edge, other), length = Math.hypot(x, y, z);
+      if (length > 0.01 && !overlap(x / length, y / length, z / length)) return null; // parallel edges say nothing new
+    }
   }
-  return best;
+  return { depth, way };
 }
 
 /// The ends of the parts of one cube's edges that are inside the other.
 function edgesInside(from, sides, other, axes, ends) {
-  const h = HALF * from.size, H = HALF * other.size;
-  for (let edge = 0; edge < 12; edge++) {
-    const k = edge >> 2, p = (edge & 1) * 2 - 1, q = (edge & 2) - 1, way = sides[k].map((v) => 2 * h * v);
-    const one = from.pos.map((c, i) => c + h * (-sides[k][i] + p * sides[(k + 1) % 3][i] + q * sides[(k + 2) % 3][i])), off = one.map((v, i) => v - other.pos[i]);
+  const walls = other.shape.sides.map((side) => ({ out: world(side.out, axes), far: side.far * HALF * other.size }));
+  for (const edge of from.shape.edges) {
+    const [one, two] = edge.map(placed(from, sides)), way = two.map((v, i) => v - one[i]), off = one.map((v, i) => v - other.pos[i]);
     let low = 0, high = 1;
-    for (const axis of axes) {
-      const start = dot(off, axis), run = dot(way, axis);
-      if (Math.abs(run) < 1e-6) { if (Math.abs(start) > H) high = -1; continue; }
-      const u = (-H - start) / run, v = (H - start) / run;
-      low = Math.max(low, Math.min(u, v)); high = Math.min(high, Math.max(u, v));
+    for (const wall of walls) {
+      const room = wall.far - dot(off, wall.out), run = dot(way, wall.out);
+      if (run > 1e-6) high = Math.min(high, room / run);
+      else if (run < -1e-6) low = Math.max(low, room / run);
+      else if (room < 0) high = -1;
     }
     if (low <= high) for (const t of [low, high]) ends.push(one.map((v, i) => v + way[i] * t));
   }
@@ -373,13 +519,13 @@ function edgesInside(from, sides, other, axes, ends) {
 function collide(cubes, dt) {
   const solid = cubes.filter((c) => s.collide && c.age >= 0 && !c.exploded), most = 2 * (s.cubeSpeed / 100 * 1.2 + 2) * dt;
   solid.forEach((a, i) => solid.slice(i + 1).forEach((b) => {
-    const p = a.sides(), q = b.sides(), hit = touch(b.pos.map((v, k) => v - a.pos[k]), p, q, HALF * a.size, HALF * b.size);
+    const p = a.sides(), q = b.sides(), hit = touch(a, p, b, q);
     if (!hit) return;
     const ends = [];
     edgesInside(a, p, b, q, ends); edgesInside(b, q, a, p, ends);
     const place = [0, 1, 2].map((k) => ends.length ? ends.reduce((t, e) => t + e[k], 0) / ends.length : (a.pos[k] + b.pos[k]) / 2);
     // the bigger one is heavier, so it gives way less
-    const side = [[a, -1], [b, 1]].map(([cube, sign]) => { const h = HALF * cube.size, ease = 1 / h ** 3; return { cube, sign, ease, turn: 1.5 * ease / h ** 2, arm: place.map((v, k) => v - cube.pos[k]) }; });
+    const side = [[a, -1], [b, 1]].map(([cube, sign]) => { const h = HALF * cube.size, ease = 1 / cube.weight(); return { cube, sign, ease, turn: 1.5 * ease / h ** 2, arm: place.map((v, k) => v - cube.pos[k]) }; });
     const ease = (way) => side.reduce((t, o) => { const c = cross(o.arm, way); return t + o.ease + o.turn * dot(c, c); }, 0);
     const slide = () => { const [u, v] = side.map((o) => { const c = cross(o.cube.spin, o.arm); return o.cube.vel.map((x, k) => x + c[k]); }); return u.map((x, k) => x - v[k]); };
     const push = (way, much) => side.forEach((o) => {
@@ -478,7 +624,7 @@ async function start() {
     gl.activeTexture(gl.TEXTURE0);
     resize(); layRain();
     // the first cube is nearly ready to blow when the page opens
-    cubes ??= [new Cube(s.explode - 9), new Cube(0), new Cube(-8)];
+    cubes ??= [new Cube(s.explode - 9, 0), new Cube(0, 1), new Cube(-8, 2)];
     const target = view(phase);
     if (viewWas !== s.view) { jump = now.map((v, i) => v - target[i]); jump[2] -= Math.round(jump[2] / TAU) * TAU; viewWas = s.view; }
     jump = jump.map((v) => v * Math.exp(-dt * 3));
@@ -488,14 +634,15 @@ async function start() {
       if (drops[i * 8 + 2] > rows(i)) respawn(i);
     }
     while (cubes.length > s.cubes) { const old = cubes.pop(); gl.deleteTexture(old.table.id); gl.deleteTexture(old.places.id); }
-    while (cubes.length < s.cubes) cubes.push(new Cube(0));
+    while (cubes.length < s.cubes) cubes.push(new Cube(0, cubes.length));
+    sea.step(dt);
     cubes.forEach((c, i) => c.step(dt, i, bursts !== seen));
     collide(cubes, dt);
     seen = bursts;
     columns.fill(drops);
 
-    const themes = SCHEMES[s.scheme], waves = new Float32Array(24);
-    cubes.forEach((c, i) => waves.set(c.wave(), i * 4));
+    const themes = SCHEMES[s.scheme], rings = new Float32Array(24);
+    sea.now().forEach((ring, i) => rings.set(ring, i * 4));
     const palette = new Float32Array(Array.from({ length: 5 }, (_, t) => themes[t % themes.length].flatMap((c) => [...linear(c), 1])).flat());
     const shared = { scale: [FOV / aspect, FOV], cam: [now[0], now[1]], roll: [Math.cos(now[2]), Math.sin(now[2])], time: time % 600, palette, atlas: 2, blocks: 3 };
     const a = s.angle * Math.PI / 180, flow = [Math.sin(a), -Math.cos(a)], [full, a1, a2, b1, b2, blocks] = layers;
@@ -503,12 +650,12 @@ async function start() {
     gl.bindFramebuffer(gl.FRAMEBUFFER, blocks.fbo); gl.viewport(0, 0, full.w, full.h);
     gl.enable(gl.DEPTH_TEST); gl.clear(gl.DEPTH_BUFFER_BIT);
     bind(2, atlas); bind(1, null); bind(0, null);
-    cube({ ...shared, glyphs: 0, parts: 1, glyphSize: GLYPH });
+    cube({ ...shared, glyphs: 0, parts: 1, solid: 4, glyphSize: GLYPH });
     cubes.forEach((c) => c.drawBox(cube));
     gl.disable(gl.DEPTH_TEST); gl.bindFramebuffer(gl.FRAMEBUFFER, full.fbo);
     gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); bind(3, blocks.tex);
     bind(1, columns.id); bind(0, letters.id);
-    rain({ ...shared, letters: 0, columns: 1, textLen, maxLen: MAX_LEN, waves, flowDir: flow, lane: [-flow[1], flow[0]], cellH: CELL, rowStep: rowStep(), halfRun, tilt: 0, rainGain: 1, lead: linear(0xe0ffed) });
+    rain({ ...shared, letters: 0, columns: 1, textLen, maxLen: MAX_LEN, rings, sea: new Float32Array([s.wave / 100, sea.front(), s.ripple / 100, sea.phase]), flowDir: flow, lane: [-flow[1], flow[0]], cellH: CELL, rowStep: rowStep(), halfRun, tilt: 0, rainGain: 1, lead: linear(0xe0ffed) });
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, fall.length * MAX_LEN);
     cubes.forEach((c) => c.draw(cube));
     gl.disable(gl.BLEND);
@@ -535,7 +682,7 @@ function buildForm(explode) {
     inputs.get(key).value = s[key];
     showSizes();
   };
-  const showSizes = () => { for (let n = 1; n <= 6; n++) inputs.get(`size${n}`).closest(".row").hidden = n > s.cubes; };
+  const showSizes = () => { for (let n = 1; n <= 6; n++) for (const key of [`size${n}`, `shape${n}`]) inputs.get(key).closest(".row").hidden = n > s.cubes; };
   const leave = (key, on) => {
     if (on) { randomised.add(key); roll(key); } else randomised.delete(key);
     dice.get(key).setAttribute("aria-pressed", on);

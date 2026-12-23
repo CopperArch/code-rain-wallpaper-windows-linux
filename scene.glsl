@@ -21,10 +21,23 @@ void hide() { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); uv = vec2(0.0); col = vec3
 //# rain
 uniform sampler2D letters, columns;
 uniform int textLen, maxLen;
-uniform vec4 waves[6];
+uniform vec4 rings[6]; // where each started, how wide it is, how strong it is
+uniform vec4 sea; // wave strength, how near the crests come, how much rings move the surface, how far the waves have run
 uniform vec2 flowDir, lane;
 uniform float cellH, rowStep, halfRun, tilt, rainGain;
 uniform vec3 lead;
+// How far the surface is lifted at a point, and how much brighter the rings make it there. The host works out the same surface to push the cubes.
+vec2 surface(vec2 at) {
+    float swell = 0.5 + 0.34 * sin(dot(at, vec2(0.30, 0.13)) - sea.w * 0.9) + 0.09 * sin(dot(at, vec2(-0.17, 0.26)) - sea.w * 0.6 + 1.7)
+        + 0.07 * sin(dot(at, vec2(0.08, -0.41)) - sea.w * 1.1 + 4.0);
+    float lift = tanh(2.0 * sea.x * swell * swell * swell), light = 1.0 + lift;
+    for (int i = 0; i < 6; i++) {
+        float off = distance(at, rings[i].xy) - rings[i].z, crest = rings[i].w * exp(-off * off / 2.5);
+        lift += sea.z * crest * 0.45 * cos(off * 1.2);
+        light *= 1.0 + crest * 3.0;
+    }
+    return vec2(clamp(lift, -0.15, 1.0), light);
+}
 void main() {
     int id = gl_InstanceID;
     vec4 a = at(columns, id / maxLen * 2), b = at(columns, id / maxLen * 2 + 1); // x z head len, text gain way
@@ -40,28 +53,26 @@ void main() {
     vec3 c = rgb(t) * fall * sqrt(fall) * 0.62;
     c = mix(c, lead * 1.5, clamp(1.6 - d, 0.0, 1.0) * 0.8);
     c *= 0.85 + 0.3 * hash(uint(id) + uint(time * 6.0));
-    for (int i = 0; i < 6; i++) {
-        float ring = (length(p.xy / p.z * 14.0 - waves[i].xy) - waves[i].z) / 0.9;
-        c *= 1.0 + waves[i].w * exp(-ring * ring) * 3.0;
-    }
+    vec2 swell = surface(p.xy);
+    p.z = mix(p.z, sea.y, swell.x);
+    p.xy *= mix(1.0, p.z / a.y, 0.35); // drawn together a little, or a near crest would have few letters left on screen
+    c *= swell.y;
     vec2 q = corner(), box = (q - 0.5) * vec2(cellH * 0.5625, cellH);
     p.xy += tilt > 0.5 ? turn(box, vec2(-way.y, way.x)) : box;
     gl_Position = project(p); uv = glyphUV(t, q); col = c * b.y * rainGain; kind = 0;
 }
 //# cube
+uniform sampler2D solid; // which way the text on each side runs and stands, then from 64 the shape as triangles
 uniform sampler2D glyphs, parts; // parts: after the blast, where each one is and how far it has tumbled
 uniform vec3 center, axis;
 uniform float age, explodeAt, lifeEnd, angle, size, power, build, fade, cover;
 uniform vec2 glyphSize;
 uniform int flash; // 0: the code, 1: the flash, 2: the block inside, drawn first and unseen, that dims what is behind like tinted glass
-const vec3 FR[6] = vec3[6](vec3(1,0,0), vec3(-1,0,0), vec3(0,0,1), vec3(0,0,-1), vec3(1,0,0), vec3(1,0,0));
-const vec3 FU[6] = vec3[6](vec3(0,1,0), vec3(0,1,0), vec3(0,1,0), vec3(0,1,0), vec3(0,0,1), vec3(0,0,-1));
 void main() {
     float dt = age - explodeAt;
     vec2 q = corner();
     if (flash == 2) {
-        int bit = 1 << gl_VertexID;
-        vec3 p = vec3((0x287a & bit) != 0 ? 1.0 : -1.0, (0x02af & bit) != 0 ? 1.0 : -1.0, (0x31e3 & bit) != 0 ? 1.0 : -1.0) * 2.08 * cover;
+        vec3 p = at(solid, 64 + gl_VertexID).xyz * 2.08 * cover;
         hide();
         if (cover > 0.0) gl_Position = project(center + spin(p, axis, angle) * size);
         return;
@@ -76,8 +87,8 @@ void main() {
     }
     int id = gl_InstanceID;
     vec4 g0 = at(glyphs, id * 3), g1 = at(glyphs, id * 3 + 1), rnd = at(glyphs, id * 3 + 2);
-    int face = int(g1.w) & 7;
-    vec3 pos = g0.xyz, tok = g1.xyz, p, R = FR[face], U = FU[face], c = rgb(int(g0.w));
+    int face = int(g1.w) & 31;
+    vec3 pos = g0.xyz, tok = g1.xyz, p, R = at(solid, face * 2).xyz, U = at(solid, face * 2 + 1).xyz, c = rgb(int(g0.w));
     float bright;
     if (dt < 0.0) {
         // assemble: code leaves the rain and settles onto the faces
@@ -98,7 +109,7 @@ void main() {
         bright = shade * smoothstep(0.0, 0.25, s) * (1.0 + 1.6 * charge * charge) + (1.0 - e) * e * 1.5;
     } else {
         // weightless: every fragment drifts and tumbles on its own until it hits a cube
-        vec4 part = at(parts, int(g1.w) >> 3);
+        vec4 part = at(parts, int(g1.w) >> 5);
         vec3 tumble = normalize(rnd.yzw - 0.5 + 1e-3);
         float ta = part.w;
         p = part.xyz + spin(spin(pos - tok, axis, angle), tumble, ta);

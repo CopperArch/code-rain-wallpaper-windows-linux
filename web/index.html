@@ -13,6 +13,9 @@
   label { display: grid; gap: 3px; color: #b4bdc9; }
   select, button { font: inherit; color: inherit; background: #2c313b; border: 0; border-radius: 5px; padding: 7px 9px; }
   button { cursor: pointer; }
+  .row { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: end; }
+  .row button { padding: 5px 8px; }
+  button[aria-pressed=true] { background: #35c864; color: #08130c; }
   input { width: 100%; margin: 0; accent-color: #35c864; }
   :focus-visible { outline: 2px solid #35ff6b; outline-offset: 2px; }
   a { color: #5cd6ff; }

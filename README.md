@@ -27,6 +27,7 @@ blows apart and drifts away. You can change nearly everything about it.
 - **Whole screen:** drift, circle, side to side, up and down, spin, rock or zoom, at any speed.
 - **Colours:** eight ready-made sets, or pick every colour yourself. Colours can also change over time.
 - **Displays:** give each display its own settings, or use the same for all.
+- **Random:** press the 🎲 beside any of these and it keeps picking new values by itself, or make everything random at once. **Surprise me** picks one new look.
 - **Ready-made looks:** Calm, Storm, Classic green, Bouncing cubes, Merry-go-round, Hyperspace and Party.
 
 ## Windows
@@ -39,7 +40,7 @@ unzip it and run `CodeRain.exe`. Nothing else needs installing.
 
 Windows may warn that it does not recognise the app, because it is not signed. Choose **More info**, then **Run anyway**.
 
-For the settings, click the `{}` icon in the system tray (it may be behind the small up arrow). Right-click it to pause or exit.
+For the settings, click the `{}` icon in the system tray (it may be behind the small up arrow). Right-click it for the settings too, or to pause or exit.
 
 To remove it, untick **Start with Windows**, choose **Exit** and delete the file. Your normal wallpaper is left as it was.
 
@@ -58,6 +59,14 @@ Open **Code Rain** from your apps menu to change the settings. `./linux/install.
 It has been tested on Ubuntu 24.04 with Sway (Wayland) and with GNOME's window manager on X11. Other desktops
 should work but are untested. On GNOME and KDE Plasma the wallpaper may cover the icons on the desktop.
 Wayland desktops need the "layer shell" feature, which most have; on GNOME it runs through XWayland instead.
+
+## Updates
+
+From version 1.1 it looks for a new version here on GitHub each time it starts and once a day, and installs it by itself.
+A download that is damaged or does not run on your computer is not installed. To turn this off, open **General** in the settings
+and untick **Install new versions from GitHub by itself**. If you have version 1.0, download 1.1 once yourself.
+
+A copy you built yourself on Windows, or that runs straight from its source folder on Linux, never updates itself.
 
 ## Going easy on your computer
 

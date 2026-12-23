@@ -4,10 +4,11 @@ struct Column { float x; float z; float head; float len; uint text; float gain; 
 cbuffer Frame : register(b0) {
     float2 scale; float2 cam;
     float cellH; float textLen; float maxLen; float time;
-    float4 waves[6];
+    float4 rings[6];               // where each started, how wide it is, how strong it is
     float2 flow; float2 lane;      // which way the rain runs, and across it
     float rowStep; float halfRun; float tilt; float rainGain;
     float2 roll; float2 pad0;      // cos and sin of the whole view's turn
+    float4 sea;                    // see Sea.cs
     float4 lead;
     float4 palette[35];            // 5 themes of 7 kinds, linear light
 };
@@ -22,14 +23,13 @@ StructuredBuffer<Glyph> glyphs : register(t0);
 StructuredBuffer<uint> text : register(t1);
 StructuredBuffer<Column> columns : register(t2);
 StructuredBuffer<float4> parts : register(t4); // after the blast: where each part is, and how far it has tumbled
+StructuredBuffer<float4> shape : register(t6); // which way the text on each side runs and stands, then from 64 the solid as triangles; see Shape.cs
 Texture2D atlas : register(t3);
 Texture2D<float> blocks : register(t5); // how far away the nearest cube is
 SamplerState samp : register(s0);
 
 struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; float3 col : COLOR0; nointerpolation uint kind : KIND; };
 
-static const float3 FR[6] = { {1,0,0}, {-1,0,0}, {0,0,1}, {0,0,-1}, {1,0,0}, {1,0,0} };
-static const float3 FU[6] = { {0,1,0}, {0,1,0}, {0,1,0}, {0,1,0}, {0,0,1}, {0,0,-1} };
 
 float hash(uint n) { n = (n << 13) ^ n; n = n * (n * n * 15731u + 789221u) + 1376312589u; return (n & 0x7fffffffu) / 2147483647.0; }
 float3 spin(float3 v, float3 k, float a) { float s, c; sincos(a, s, c); return v * c + cross(k, v) * s + k * dot(k, v) * (1 - c); }
@@ -38,6 +38,19 @@ float2 corner(uint v) { return float2(v & 1, v >> 1); }
 float2 glyphUV(uint ch, float2 q) { uint i = ch - 32; return (float2(i % 16, i / 16) + float2(q.x, 1 - q.y)) / float2(16, 6); }
 float2 turn(float2 v, float2 r) { return float2(v.x * r.x - v.y * r.y, v.x * r.y + v.y * r.x); }
 float4 project(float3 p) { p.xy = turn(p.xy - cam, roll); return float4(p.xy * scale, p.z - 0.5, p.z); }
+
+// How far the surface is lifted at a point, as in Sea.cs, and how much brighter the rings make it there.
+float2 surface(float2 at) {
+    float swell = 0.5 + 0.34 * sin(dot(at, float2(0.30, 0.13)) - sea.w * 0.9) + 0.09 * sin(dot(at, float2(-0.17, 0.26)) - sea.w * 0.6 + 1.7)
+        + 0.07 * sin(dot(at, float2(0.08, -0.41)) - sea.w * 1.1 + 4);
+    float lift = tanh(2 * sea.x * swell * swell * swell), light = 1 + lift;
+    [unroll] for (int i = 0; i < 6; i++) {
+        float off = distance(at, rings[i].xy) - rings[i].z, crest = rings[i].w * exp(-off * off / 2.5);
+        lift += sea.z * crest * 0.45 * cos(off * 1.2);
+        light *= 1 + crest * 3;
+    }
+    return float2(clamp(lift, -0.15, 1), light);
+}
 
 V hidden() { V o; o.pos = float4(2, 2, 2, 1); o.uv = 0; o.col = 0; o.kind = 0; return o; }
 
@@ -59,12 +72,11 @@ V VSRain(uint v : SV_VertexID, uint id : SV_InstanceID) {
     float tip = saturate(1.6 - d);
     col = lerp(col, lead.rgb * 1.5, tip * 0.8);
     col *= 0.85 + 0.3 * hash(id + (uint)(time * 6));
-    // the blast lights up the rain as its wave passes through
-    [unroll] for (int i = 0; i < 6; i++) {
-        float2 seen = p.xy / p.z * 14;
-        float ring = (length(seen - waves[i].xy) - waves[i].z) / 0.9;
-        col *= 1 + waves[i].w * exp(-ring * ring) * 3;
-    }
+    float2 swell = surface(p.xy);
+    float still = p.z;
+    p.z = lerp(p.z, sea.y, swell.x);
+    p.xy *= lerp(1, p.z / still, 0.35); // drawn together a little, or a near crest would have few letters left on screen
+    col *= swell.y;
     float2 q = corner(v);
     float2 box = (q - 0.5) * float2(cellH * 0.5625, cellH);
     p.xy += tilt > 0.5 ? turn(box, float2(-way.y, way.x)) : box;
@@ -75,7 +87,7 @@ V VSRain(uint v : SV_VertexID, uint id : SV_InstanceID) {
 V VSCube(uint v : SV_VertexID, uint id : SV_InstanceID) {
     Glyph g = glyphs[id];
     float2 q = corner(v), off = (q - 0.5) * float2(glyphW, glyphH);
-    float3 col = rgb(g.code), p, R = FR[g.face & 7], U = FU[g.face & 7];
+    float3 col = rgb(g.code), p, R = shape[(g.face & 31) * 2].xyz, U = shape[(g.face & 31) * 2 + 1].xyz;
     float dt = age - explodeAt, bright;
     if (dt < 0) {
         // assemble: code leaves the rain and settles onto the faces
@@ -98,7 +110,7 @@ V VSCube(uint v : SV_VertexID, uint id : SV_InstanceID) {
         bright += (1 - e) * e * 1.5;
     } else {
         // weightless: every fragment drifts and tumbles on its own until it hits a cube
-        float4 part = parts[g.face >> 3];
+        float4 part = parts[g.face >> 5];
         float a = angle;
         float3 tumble = normalize(g.rnd.yzw - 0.5 + 1e-3);
         float ta = part.w;
@@ -117,8 +129,7 @@ V VSCube(uint v : SV_VertexID, uint id : SV_InstanceID) {
 // The inside of a cube: drawn first and unseen, it dims whatever is behind like tinted glass.
 V VSBox(uint v : SV_VertexID) {
     if (cover <= 0) return hidden();
-    uint bit = 1u << v;
-    float3 p = float3(0x287a & bit ? 1 : -1, 0x02af & bit ? 1 : -1, 0x31e3 & bit ? 1 : -1) * 2.08 * cover;
+    float3 p = shape[64 + v].xyz * 2.08 * cover;
     V o; o.pos = project(center + spin(p, axis, angle) * size); o.uv = 0; o.col = 0; o.kind = 0;
     return o;
 }

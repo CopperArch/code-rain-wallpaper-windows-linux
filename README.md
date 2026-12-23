@@ -14,6 +14,7 @@ blows apart and drifts away. You can change nearly everything about it.
 | | |
 | --- | --- |
 | ![A cube of code in the original colours](images/cube.jpg) | ![The pieces of an exploded cube flying round another cube](images/explosion.jpg) |
+| ![Waves of code swelling towards the screen](images/waves.jpg) | ![All six shapes: cube, oblong, cone, hexagon, cylinder and pyramid](images/shapes.jpg) |
 | ![Matrix green](images/green.jpg) | ![Neon, with the rain running sideways and cubes circling](images/neon.jpg) |
 | ![Fire, falling diagonally](images/fire.jpg) | ![The settings window on Linux beside the wallpaper](images/linux.jpg) |
 
@@ -22,13 +23,14 @@ blows apart and drifts away. You can change nearly everything about it.
 ## What you can change
 
 - **Rain:** direction (up, down, left, right or any angle), speed, amount, trail length, letter size and brightness.
-- **Cubes:** how many, the size of each one, how fast they spin, and how they move: bounce, circle, figure of eight, wander and more. They come towards you and grow, then go away and shrink. They are solid: when two meet, where and how hard they hit decides which way each one flies and how it spins. You can also let them pass through each other.
+- **Waves and ripples:** the code swells towards you in waves. Choose how strong they are, how close they come and how fast they roll. A wave that hits a cube pushes it at the screen, and a cube that gets squeezed there explodes and sends a ripple through the code. Ripples also come by themselves as often as you like, even with no cubes at all.
+- **Cubes:** how many, the size and shape of each one (cube, oblong, cone, hexagon, cylinder or pyramid), how fast they spin, and how they move: bounce, circle, figure of eight, wander and more. They come towards you and grow, then go away and shrink. They are solid: when two meet, where and how hard they hit decides which way each one flies and how it spins. You can also let them pass through each other.
 - **Explosions:** how long until a cube explodes, how powerful it is, how long the pieces float, or no explosions at all. The pieces bounce off the other cubes.
 - **Whole screen:** drift, circle, side to side, up and down, spin, rock or zoom, at any speed.
 - **Colours:** eight ready-made sets, or pick every colour yourself. Colours can also change over time.
 - **Displays:** give each display its own settings, or use the same for all.
 - **Random:** press the 🎲 beside any of these and it keeps picking new values by itself, or make everything random at once. **Surprise me** picks one new look.
-- **Ready-made looks:** Calm, Storm, Classic green, Bouncing cubes, Merry-go-round, Hyperspace and Party.
+- **Ready-made looks:** Calm, Storm, Classic green, Ocean, Bouncing cubes, Shapes, Merry-go-round, Hyperspace and Party.
 
 ## Windows
 

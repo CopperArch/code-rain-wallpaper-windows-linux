@@ -21,11 +21,11 @@ struct Column { public float X, Z, Head, Len; public uint Text; public float Gai
 [StructLayout(LayoutKind.Sequential)]
 struct FrameData
 {
-    public Vector2 Scale, Cam; public float CellH, TextLen, MaxLen, Time; public Waves Waves;
-    public Vector2 Flow, Lane; public float RowStep, HalfRun, Tilt, RainGain; public Vector2 Roll, Pad; public Vector4 Lead; public Palette Palette;
+    public Vector2 Scale, Cam; public float CellH, TextLen, MaxLen, Time; public Rings Rings;
+    public Vector2 Flow, Lane; public float RowStep, HalfRun, Tilt, RainGain; public Vector2 Roll, Pad; public Vector4 Sea, Lead; public Palette Palette;
 }
 
-[InlineArray(Scene.MaxCubes)] struct Waves { Vector4 first; }
+[InlineArray(Sea.MaxRings)] struct Rings { Vector4 first; }
 [InlineArray(Scheme.ThemeCount * Scheme.Kinds)] struct Palette { Vector4 first; }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -42,6 +42,7 @@ sealed class Gpu : IDisposable
     public readonly ID3D11VertexShader RainVS, CubeVS, BoxVS, FlashVS, FullVS;
     public readonly ID3D11PixelShader GlyphPS, DownPS, BlurPS, FinalPS;
     public readonly ID3D11ShaderResourceView Atlas, Text;
+    public readonly ID3D11ShaderResourceView[] Shapes;
     public readonly ID3D11SamplerState Sampler;
     public readonly ID3D11BlendState Additive;
     public readonly ID3D11RasterizerState NoCull;
@@ -89,9 +90,16 @@ sealed class Gpu : IDisposable
         for (int i = 0; i < 160; i++)
             text.AddRange(CodeText.Take(rng, 180, rain: true).Where(c => c.Ch != ' ').Select(c => c.Packed));
         TextLen = text.Count;
-        using var buffer = Structured<uint>(TextLen);
-        Ctx.UpdateSubresource(text.ToArray(), buffer);
-        Text = Device.CreateShaderResourceView(buffer);
+        Text = Fixed(text.ToArray());
+        Shapes = Enum.GetValues<CubeShape>().Select(k => Fixed(Shape.Of(k).Texels)).ToArray();
+    }
+
+    /// A list the shaders read that never changes.
+    ID3D11ShaderResourceView Fixed<T>(T[] data) where T : unmanaged
+    {
+        using var buffer = Structured<T>(data.Length);
+        Ctx.UpdateSubresource(data, buffer);
+        return Device.CreateShaderResourceView(buffer);
     }
 
     public ID3D11Buffer Structured<T>(int count) where T : unmanaged => Device.CreateBuffer(new BufferDescription(
@@ -139,13 +147,10 @@ sealed class Gpu : IDisposable
     public void Dispose() { Ctx.ClearState(); Ctx.Flush(); Ctx.Dispose(); Device.Dispose(); }
 }
 
-/// One code cube: assembles, turns, travels, explodes, drifts away, then is reborn with new code.
+/// One code cube, or another shape: assembles, turns, travels, explodes, drifts away, then is reborn with new code.
 sealed class CodeCube : IDisposable
 {
-    const int Rows = 18, Cols = 32;
-    const float Half = 2.15f, GlyphH = 2 * Half / Rows, GlyphW = 2 * Half / Cols;
-    static readonly Vector3[] R = { new(1, 0, 0), new(-1, 0, 0), new(0, 0, 1), new(0, 0, -1), new(1, 0, 0), new(1, 0, 0) };
-    static readonly Vector3[] U = { new(0, 1, 0), new(0, 1, 0), new(0, 1, 0), new(0, 1, 0), new(0, 0, 1), new(0, 0, -1) };
+    const float Half = 2.15f;
 
     /// A word that came off in the blast. Place and speeds are measured from the cube's centre, in cube sizes.
     struct Part { public Vector3 From, Place, Drift, Blast; public Vector4 Rnd; public float Turned, Rate; }
@@ -153,21 +158,23 @@ sealed class CodeCube : IDisposable
     readonly Gpu gpu;
     readonly ID3D11Buffer buffer, places, constants;
     readonly ID3D11ShaderResourceView view, placeView;
-    readonly List<Part> parts = new(6 * Rows * Cols);
-    readonly Vector4[] placed4 = new Vector4[6 * Rows * Cols];
+    readonly List<Part> parts = new(Shape.MostCells);
+    readonly Vector4[] spots = new Vector4[Shape.MostCells];
+    CubeShape kind;
     double age, blastAge, travel;
     bool exploded, placed;
     int count;
     float omega, size = 1, range = 1, free; // free: seconds since another cube last knocked it
+    float wall, nearest = 99, squeezed; // the nearest it can get to the screen, may get now, and how long a wave has pressed it there
     readonly Body body = new();
     Vector3 home, heading, goal; // home: a little out of line, so a row of cubes looks natural
 
-    public CodeCube(Gpu gpu, double startAge, Random rng)
+    public CodeCube(Gpu gpu, double startAge, CubeShape shape, Random rng)
     {
-        this.gpu = gpu; age = startAge;
-        buffer = gpu.Structured<Glyph>(6 * Rows * Cols);
+        this.gpu = gpu; age = startAge; kind = shape;
+        buffer = gpu.Structured<Glyph>(Shape.MostCells);
         view = gpu.Device.CreateShaderResourceView(buffer);
-        places = gpu.Structured<Vector4>(placed4.Length);
+        places = gpu.Structured<Vector4>(spots.Length);
         placeView = gpu.Device.CreateShaderResourceView(places);
         constants = gpu.Constant<CubeData>();
         Reset(rng);
@@ -179,57 +186,90 @@ sealed class CodeCube : IDisposable
         home = new Vector3(Rand(-0.7f, 0.7f), Rand(-1.3f, 1.3f), Rand(15, 18.5f));
         omega = Rand(0.2f, 0.32f);
         body.Spin = Vector3.Normalize(new Vector3(Rand(-0.6f, 0.6f), rng.Next(2) == 0 ? 1 : -1, Rand(-0.35f, 0.35f))) * 1e-3f;
-        body.Turn = Quaternion.Identity; body.Velocity = default; free = 99; exploded = false; placed = false;
+        body.Turn = Quaternion.Identity; body.Velocity = default; free = nearest = 99; squeezed = 0; exploded = false; placed = false;
         float Either(float v) => rng.Next(2) == 0 ? v : -v;
         heading = Vector3.Normalize(new Vector3(Either(Rand(0.5f, 0.9f)), Either(Rand(0.4f, 0.8f)), Either(Rand(0.4f, 0.8f))));
+        Write(rng);
+    }
 
+    /// Covers its sides with new code.
+    void Write(Random rng)
+    {
+        body.Shape = Shape.Of(kind);
         parts.Clear();
-        var list = new List<Glyph>(6 * Rows * Cols);
-        for (int face = 0; face < 6; face++)
+        var list = new List<Glyph>(Shape.MostCells);
+        foreach (var block in body.Shape.Text)
         {
-            Vector3 n = Vector3.Cross(U[face], R[face]);
-            var cells = CodeText.Take(rng, Rows * Cols);
-            for (int row = 0; row < Rows; row++)
-                for (int col = 0; col < Cols;)
+            var code = CodeText.Take(rng, block.Sum(line => line.Length));
+            int first = 0;
+            foreach (var line in block)
+            {
+                for (int i = 0; i < line.Length;)
                 {
                     // each word is one rigid fragment, so it stays readable as it floats away
-                    int end = col, token = cells[row * Cols + col].Token;
-                    while (end < Cols && cells[row * Cols + end].Token == token) end++;
-                    Vector3 At(float c) => n * Half + R[face] * ((c + 0.5f) * GlyphW - Half) + U[face] * (Half - (row + 0.5f) * GlyphH);
-                    var tok = At((col + end - 1) / 2f);
+                    int end = i;
+                    Vector3 middle = default;
+                    for (; end < line.Length && code[first + end].Token == code[first + i].Token; end++) middle += line[end].At;
+                    middle *= Half / (end - i);
                     var rnd = new Vector4(rng.NextSingle(), rng.NextSingle(), rng.NextSingle(), rng.NextSingle());
-                    for (; col < end; col++)
-                    {
-                        var cell = cells[row * Cols + col];
-                        if (cell.Ch != ' ') list.Add(new Glyph { Pos = At(col), Code = cell.Packed, Tok = tok, Face = (uint)(face | parts.Count << 3), Rnd = rnd });
-                    }
-                    parts.Add(new Part { From = tok, Rnd = rnd });
+                    for (; i < end; i++)
+                        if (code[first + i].Ch != ' ')
+                            list.Add(new Glyph { Pos = line[i].At * Half, Code = code[first + i].Packed, Tok = middle, Face = (uint)(line[i].Side | parts.Count << 5), Rnd = rnd });
+                    parts.Add(new Part { From = middle, Rnd = rnd });
                 }
+                first += line.Length;
+            }
         }
         count = list.Count;
-        while (list.Count < 6 * Rows * Cols) list.Add(default);
+        while (list.Count < Shape.MostCells) list.Add(default);
         gpu.Ctx.UpdateSubresource(list.ToArray(), buffer);
     }
 
     static double Build(Settings s) => s.Explode ? Math.Min(s.BuildTime, s.ExplodeAfter * 0.8) : s.BuildTime;
 
-    public void Step(double dt, Settings s, bool burst, int slot, Random rng, float aspect)
+    /// True at the moment it explodes.
+    public bool Step(double dt, Settings s, bool burst, int slot, Random rng, float aspect, Sea sea)
     {
         age += dt;
         (float scale, range) = s.Fit(aspect);
         size = s.SizeOf(slot) * scale; body.Half = Half * size;
-        if (age < 0) return;
+        if (!exploded && kind != s.ShapeOf(slot)) { kind = s.ShapeOf(slot); Write(rng); }
+        if (age < 0) return false;
         if (exploded)
         {
             // the pieces keep the cube's momentum for a while
             body.Center += body.Velocity * (float)dt;
             body.Velocity *= MathF.Exp(-(float)dt * 0.5f);
-            if (age > blastAge + s.FloatTime) { age = 0; Reset(rng); }
-            return;
+            if (age > blastAge + s.FloatTime) { age = 0; kind = s.ShapeOf(slot); Reset(rng); }
+            return false;
         }
         Turn((float)dt, omega * (float)s.CubeSpin / 100);
         Travel((float)dt, s, slot, aspect);
-        if ((s.Explode && age >= s.ExplodeAfter) || (burst && age >= Build(s))) { exploded = true; blastAge = age; Burst((float)s.ExplodePower / 100); }
+        bool crushed = Ride(sea, (float)dt);
+        if ((s.Explode && age >= s.ExplodeAfter) || ((burst || crushed) && age >= Build(s))) { exploded = true; blastAge = age; Burst((float)s.ExplodePower / 100); }
+        return exploded;
+    }
+
+    /// A wave lifts the corners it gets under, which also tips the cube over. True once it has been squeezed against the screen.
+    bool Ride(Sea sea, float dt)
+    {
+        wall = 4.5f + 3 * size;
+        bool lifted = false;
+        float deepest = 0;
+        for (int corner = 0; sea.Moves && corner < 4; corner++)
+        {
+            var at = body.Center + new Vector3((corner & 1) * 2 - 1, ((corner & 2) - 1), 1) * 0.45f * body.Half;
+            float under = body.Center.Z + body.Half - sea.Depth(new(at.X, at.Y));
+            deepest = Math.Max(deepest, under);
+            float push = 18 * Math.Min(under, 3) + 5 * body.Velocity.Z;
+            if (under <= 0 || push <= 0) continue;
+            lifted = true;
+            body.Push(at, new Vector3(0, 0, -push * dt * body.Weight / 4));
+        }
+        // it may come nearer than on its own path while a wave carries it, and backs off slowly afterwards
+        nearest = lifted ? wall : nearest + 3 * dt;
+        squeezed = lifted && deepest > 0.5f && body.Center.Z < wall + 0.4f ? squeezed + dt : 0;
+        return squeezed > 0.1f;
     }
 
     /// How far a cube may go to the sides at a given distance.
@@ -294,9 +334,16 @@ sealed class CodeCube : IDisposable
         Stay(dt, aspect, near, far);
     }
 
+    /// Turns it back at the edges of the room it has.
     void Stay(float dt, float aspect, float near, float far)
     {
         var side = Room(Math.Clamp(body.Center.Z, near, far), aspect);
+        if (body.Center.Z < near) // carried by a wave: stay in sight
+        {
+            float pull = (near - body.Center.Z) * 0.3f * dt;
+            body.Velocity -= new Vector3(body.Center.X, body.Center.Y, 0) * pull;
+            near = Math.Clamp(nearest, wall, near);
+        }
         Keep(ref body.Center.X, ref body.Velocity.X, -side.X, side.X, dt);
         Keep(ref body.Center.Y, ref body.Velocity.Y, -side.Y, side.Y, dt);
         Keep(ref body.Center.Z, ref body.Velocity.Z, near, far, dt);
@@ -351,22 +398,27 @@ sealed class CodeCube : IDisposable
         float weight = body.Weight / Math.Max(1, all.Length);
         foreach (var cube in cubes)
         {
-            float block = s.CubesCollide ? cube.body.Half * cube.Cover(s) : 0;
+            float block = s.CubesCollide ? cube.body.Half * cube.Cover(s) : 0, skin = 0.12f * size;
             if (block <= 0) continue;
-            block += 0.12f * size;
+            float reach = cube.body.Shape.Reach * block + 2 * skin;
             var into = Quaternion.Conjugate(cube.body.Turn);
             foreach (ref var part in all)
             {
                 var at = body.Center + part.Place * size;
+                if (Vector3.DistanceSquared(at, cube.body.Center) > reach * reach) continue;
                 var inside = Vector3.Transform(at - cube.body.Center, into);
-                var far = Vector3.Abs(inside);
-                float most = Math.Max(far.X, Math.Max(far.Y, far.Z));
-                if (most >= block) continue;
-                int side = most == far.X ? 0 : most == far.Y ? 1 : 2;
+                // it leaves through the side it is nearest to
+                float gap = float.MinValue;
                 Vector3 normal = default;
-                normal[side] = inside[side] < 0 ? -1 : 1;
+                foreach (var side in cube.body.Shape.Sides)
+                {
+                    float off = Vector3.Dot(side.Out, inside) - side.Far * block;
+                    if (off > gap) { gap = off; normal = side.Out; }
+                    if (gap >= skin) break;
+                }
+                if (gap >= skin) continue;
                 normal = Vector3.Transform(normal, cube.body.Turn);
-                part.Place += normal * (Math.Min(block - most, 10 * dt) / size);
+                part.Place += normal * (Math.Min(skin - gap, 10 * dt) / size);
                 float closing = Vector3.Dot(body.Velocity + (part.Drift + part.Blast) * size - cube.body.SpeedAt(at - cube.body.Center), normal);
                 if (closing >= 0) continue;
                 float blast = Vector3.Dot(part.Blast, normal), turned = blast < 0 ? -1.6f * blast : 0;
@@ -376,8 +428,8 @@ sealed class CodeCube : IDisposable
                 cube.body.Push(at, normal * (1.6f * closing * weight));
             }
         }
-        for (int i = 0; i < all.Length; i++) placed4[i] = new Vector4(all[i].Place, all[i].Turned);
-        gpu.Ctx.UpdateSubresource(placed4, places);
+        for (int i = 0; i < all.Length; i++) spots[i] = new Vector4(all[i].Place, all[i].Turned);
+        gpu.Ctx.UpdateSubresource(spots, places);
     }
 
     /// How much of the solid block inside is there: it grows as the code settles and is gone after the blast.
@@ -390,13 +442,7 @@ sealed class CodeCube : IDisposable
 
     bool Solid => age >= 0 && !exploded;
 
-    /// Expanding ring that brightens the rain: xy = place, z = radius, w = strength.
-    public Vector4 Wave(Settings s)
-    {
-        if (!exploded) return default;
-        float t = (float)(age - blastAge);
-        return new Vector4(body.Center.X / body.Center.Z * 14, body.Center.Y / body.Center.Z * 14, t * 3.5f, MathF.Exp(-t * 0.6f) * MathF.Min(2, (float)s.ExplodePower / 100));
-    }
+    public Vector2 Place => new(body.Center.X, body.Center.Y);
 
     /// Draws the block that dims what is behind the cube. All cubes do this before anything else is drawn.
     public void DrawBox(Settings s)
@@ -408,14 +454,14 @@ sealed class CodeCube : IDisposable
         var data = new CubeData
         {
             Center = body.Center, Age = (float)age, Axis = sin > 1e-5f ? new Vector3(turn.X, turn.Y, turn.Z) / sin : Vector3.UnitY, Cover = Cover(s),
-            ExplodeAt = (float)blast, LifeEnd = (float)(blast + s.FloatTime), GlyphW = GlyphW, GlyphH = GlyphH,
+            ExplodeAt = (float)blast, LifeEnd = (float)(blast + s.FloatTime), GlyphW = Half * Shape.GlyphW, GlyphH = Half * Shape.GlyphH,
             Angle = 2 * MathF.Atan2(sin, turn.W), Size = size, Power = (float)s.ExplodePower / 100, Build = (float)Build(s),
             Fade = (float)Math.Min(7, s.FloatTime * 0.4),
         };
         gpu.Ctx.UpdateSubresource(in data, constants);
         gpu.Ctx.VSSetConstantBuffer(1, constants);
-        gpu.Ctx.VSSetShader(gpu.BoxVS);
-        gpu.Ctx.Draw(14, 0);
+        gpu.Ctx.VSSetShaderResource(6, gpu.Shapes[(int)kind]);
+        gpu.Ctx.Draw((uint)(body.Shape.Texels.Length - Shape.Mesh), 0);
     }
 
     public void Draw()
@@ -424,6 +470,7 @@ sealed class CodeCube : IDisposable
         gpu.Ctx.VSSetConstantBuffer(1, constants);
         gpu.Ctx.VSSetShaderResource(4, placeView);
         gpu.Ctx.VSSetShaderResource(0, view);
+        gpu.Ctx.VSSetShaderResource(6, gpu.Shapes[(int)kind]);
         gpu.Ctx.VSSetShader(gpu.FlashVS);
         gpu.Ctx.DrawInstanced(4, 1, 0, 0);
         gpu.Ctx.VSSetShader(gpu.CubeVS);
@@ -458,6 +505,7 @@ sealed class Scene : IDisposable
     Target hdr = null!, a1 = null!, a2 = null!, b1 = null!, b2 = null!;
     readonly ID3D11Buffer frame, post;
     readonly List<CodeCube> cubes = new();
+    readonly Sea sea = new();
     ID3D11Buffer? columnBuffer;
     ID3D11ShaderResourceView? columnView;
     Column[] columns = Array.Empty<Column>();
@@ -491,7 +539,7 @@ sealed class Scene : IDisposable
         {
             double age = settings.Explode ? i * Math.Min(cycle / n, 25) : -i * 2;
             if (settings.Explode && age > settings.ExplodeAfter) age -= cycle;
-            cubes.Add(new CodeCube(gpu, age - phase, rng));
+            cubes.Add(new CodeCube(gpu, age - phase, settings.ShapeOf(i), rng));
         }
     }
 
@@ -635,10 +683,12 @@ sealed class Scene : IDisposable
 
         int want = (int)s.CubeCount;
         while (cubes.Count > want) { cubes[^1].Dispose(); cubes.RemoveAt(cubes.Count - 1); }
-        while (cubes.Count < want) cubes.Add(new CodeCube(gpu, 0, rng));
+        while (cubes.Count < want) cubes.Add(new CodeCube(gpu, 0, s.ShapeOf(cubes.Count), rng));
         bool burst = bursts != Settings.Bursts;
         bursts = Settings.Bursts;
-        for (int i = 0; i < cubes.Count; i++) cubes[i].Step(dt, s, burst, i, rng, aspect);
+        sea.Step((float)dt, s, aspect, rng);
+        for (int i = 0; i < cubes.Count; i++)
+            if (cubes[i].Step(dt, s, burst, i, rng, aspect, sea)) sea.Ring(cubes[i].Place, MathF.Min(2, (float)s.ExplodePower / 100));
         CodeCube.Collide(cubes, (float)dt, s);
     }
 
@@ -676,9 +726,9 @@ sealed class Scene : IDisposable
             Flow = flow, Lane = new Vector2(-flow.Y, flow.X), RowStep = RowStep(cellH, s.RainAngle + turned), HalfRun = halfRun,
             Tilt = s.TiltLetters ? 1 : 0, RainGain = (float)s.RainBright / 100,
             Roll = new Vector2(MathF.Cos(viewNow.Z), MathF.Sin(viewNow.Z)),
-            Lead = new Vector4(Linear(Shifted(s.LeadColour, hue)), 1),
+            Sea = sea.Shape, Lead = new Vector4(Linear(Shifted(s.LeadColour, hue)), 1),
         };
-        for (int i = 0; i < cubes.Count; i++) data.Waves[i] = cubes[i].Wave(s);
+        for (int i = 0; i < Sea.MaxRings; i++) data.Rings[i] = sea.RingNow(i);
         var themes = Scheme.ThemesOf(s);
         for (int t = 0; t < Scheme.ThemeCount; t++)
             for (int k = 0; k < Scheme.Kinds; k++)
@@ -691,7 +741,7 @@ sealed class Scene : IDisposable
         Begin(hdr.Rtv, hdr.W, hdr.H);
         c.ClearRenderTargetView(hdr.Rtv, new Color4(0, 0, 0, 1));
         c.ClearDepthStencilView(depthView, DepthStencilClearFlags.Depth, 1, 0);
-        c.IASetPrimitiveTopology(PrimitiveTopology.TriangleStrip);
+        c.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
         c.VSSetConstantBuffer(0, frame);
         c.VSSetShaderResource(1, gpu.Text);
         c.VSSetShaderResource(2, columnView!);
@@ -699,7 +749,9 @@ sealed class Scene : IDisposable
         c.PSUnsetShaderResource(5);
         c.OMSetRenderTargets((ID3D11RenderTargetView)null!, depthView);
         c.PSSetShader(null);
+        c.VSSetShader(gpu.BoxVS);
         foreach (var cube in cubes) cube.DrawBox(s);
+        c.IASetPrimitiveTopology(PrimitiveTopology.TriangleStrip);
         c.OMSetRenderTargets(hdr.Rtv);
         c.PSSetShaderResource(5, blocks);
         c.PSSetShader(gpu.GlyphPS);

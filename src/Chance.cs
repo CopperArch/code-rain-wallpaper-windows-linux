@@ -18,7 +18,9 @@ sealed record Chance(string Id, Action<Settings, Random> Pick, Action<Settings, 
             new("Custom", (s, r) => s.Custom = Enumerable.Range(0, Scheme.Kinds).Select(_ => Colour(r, 0.45, 1, 1)).ToArray(), (from, to) => to.Custom = (int[])from.Custom.Clone()),
             new("Background", (s, r) => s.Background = Colour(r, 0.6, 0, 0.16), (from, to) => to.Background = from.Background), // dark, so the code stays readable
             new("LeadColour", (s, r) => s.LeadColour = Colour(r, 0.25, 1, 1), (from, to) => to.LeadColour = from.LeadColour),
-        }).ToArray();
+        })
+        .Concat(Enumerable.Range(0, Scene.MaxCubes).Select(i => new Chance($"Cube{i + 1}Shape", (s, r) => s.SetShape(i, One<CubeShape>(r)), (from, to) => to.SetShape(i, from.ShapeOf(i)))))
+        .ToArray();
 
     static T One<T>(Random r) where T : struct, Enum { var all = Enum.GetValues<T>(); return all[r.Next(all.Length)]; }
 

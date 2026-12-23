@@ -25,6 +25,13 @@ sealed class Settings
     public double RainBright { get; set; } = 100;
     public double TextSize { get; set; } = 100;
 
+    // waves in the rain
+    public double WaveStrength { get; set; } = 100;
+    public double WaveClose { get; set; } = 70;
+    public double WaveSpeed { get; set; } = 100;
+    public double RippleStrength { get; set; } = 100;
+    public double RippleEvery { get; set; } = 20;
+
     // cubes
     public double CubeCount { get; set; } = 3;
     public double CubeSize { get; set; } = 100;
@@ -35,6 +42,12 @@ sealed class Settings
     public double Cube4Size { get; set; } = 100;
     public double Cube5Size { get; set; } = 100;
     public double Cube6Size { get; set; } = 100;
+    public CubeShape Cube1Shape { get; set; }
+    public CubeShape Cube2Shape { get; set; }
+    public CubeShape Cube3Shape { get; set; }
+    public CubeShape Cube4Shape { get; set; }
+    public CubeShape Cube5Shape { get; set; }
+    public CubeShape Cube6Shape { get; set; }
     public double CubeSpin { get; set; } = 100;
     public CubeMove CubeMove { get; set; } = CubeMove.Still;
     public double CubeSpeed { get; set; } = 100;
@@ -80,6 +93,21 @@ sealed class Settings
         return (float)Math.Clamp(CubeSize * own / 10000, 0.15, 2.5);
     }
 
+    public CubeShape ShapeOf(int slot) => slot switch { 0 => Cube1Shape, 1 => Cube2Shape, 2 => Cube3Shape, 3 => Cube4Shape, 4 => Cube5Shape, _ => Cube6Shape };
+
+    public void SetShape(int slot, CubeShape shape)
+    {
+        switch (slot)
+        {
+            case 0: Cube1Shape = shape; break;
+            case 1: Cube2Shape = shape; break;
+            case 2: Cube3Shape = shape; break;
+            case 3: Cube4Shape = shape; break;
+            case 4: Cube5Shape = shape; break;
+            default: Cube6Shape = shape; break;
+        }
+    }
+
     /// Cubes that bounce off each other need space, so a crowd gets more room to move in and shrinks if the screen still cannot hold it.
     public (float Scale, float Range) Fit(float aspect)
     {
@@ -100,6 +128,14 @@ sealed class Settings
         new("RainLength", "Trail length", "%", 30, 200, 5, 50, 200, s => s.RainLength, (s, v) => s.RainLength = v),
         new("TextSize", "Letter size", "%", 50, 300, 5, 60, 180, s => s.TextSize, (s, v) => s.TextSize = v),
         new("RainBright", "Brightness", "%", 10, 300, 5, 60, 180, s => s.RainBright, (s, v) => s.RainBright = v),
+    };
+    public static readonly Slider[] WaveSliders =
+    {
+        new("WaveStrength", "Wave strength", "%", 0, 200, 5, 30, 180, s => s.WaveStrength, (s, v) => s.WaveStrength = v),
+        new("WaveClose", "How close waves come", "%", 0, 100, 5, 20, 90, s => s.WaveClose, (s, v) => s.WaveClose = v),
+        new("WaveSpeed", "Wave speed", "%", 0, 500, 10, 40, 250, s => s.WaveSpeed, (s, v) => s.WaveSpeed = v),
+        new("RippleStrength", "Ripple strength", "%", 0, 200, 5, 40, 180, s => s.RippleStrength, (s, v) => s.RippleStrength = v),
+        new("RippleEvery", "New ripple every (0 = never)", " s", 0, 120, 1, 4, 40, s => s.RippleEvery, (s, v) => s.RippleEvery = v),
     };
     public static readonly Slider[] CubeSliders =
     {
@@ -143,15 +179,17 @@ sealed class Settings
     {
         new("RandomEvery", "New values every", " s", 5, 600, 5, 5, 600, s => s.RandomEvery, (s, v) => s.RandomEvery = v),
     };
-    public static readonly Slider[] LookSliders = new[] { RainSliders, CubeSliders, BlastSliders, ViewSliders, ColourSliders, GeneralSliders }.SelectMany(g => g).ToArray();
+    public static readonly Slider[] LookSliders = new[] { RainSliders, WaveSliders, CubeSliders, BlastSliders, ViewSliders, ColourSliders, GeneralSliders }.SelectMany(g => g).ToArray();
 
     public static readonly (string Name, Func<Settings> Make)[] Presets =
     {
         ("Original", () => new Settings()),
-        ("Calm", () => new Settings { RainSpeed = 35, RainAmount = 60, CubeCount = 1, CubeSpin = 50, ExplodeAfter = 90, ExplodePower = 50, Scheme = "Ice blue", ViewAmount = 40 }),
+        ("Calm", () => new Settings { RainSpeed = 35, RainAmount = 60, CubeCount = 1, CubeSpin = 50, ExplodeAfter = 90, ExplodePower = 50, Scheme = "Ice blue", ViewAmount = 40, WaveStrength = 50, WaveClose = 30 }),
         ("Storm", () => new Settings { RainAngle = 25, RainSpeed = 300, RainAmount = 180, CubeMove = CubeMove.Bounce, CubeSpeed = 300, CubeSpin = 300, BuildTime = 4, ExplodeAfter = 10, ExplodePower = 250, FloatTime = 12, Glow = 150 }),
         ("Classic green", () => new Settings { Scheme = "Matrix green", CubeCount = 0, RainAmount = 160, Background = 0x000000 }),
+        ("Ocean", () => new Settings { Scheme = "Ice blue", CubeCount = 0, RainSpeed = 50, RainAmount = 160, WaveStrength = 160, WaveClose = 80, RippleEvery = 6 }),
         ("Bouncing cubes", () => new Settings { CubeCount = 5, CubeSize = 60, CubeMove = CubeMove.Bounce, CubeSpeed = 250, CubeRange = 100, Explode = false, RainBright = 60 }),
+        ("Shapes", () => new Settings { CubeCount = 6, CubeMove = CubeMove.Wander, ExplodeAfter = 60, Cube2Shape = CubeShape.Oblong, Cube3Shape = CubeShape.Cone, Cube4Shape = CubeShape.Hexagon, Cube5Shape = CubeShape.Cylinder, Cube6Shape = CubeShape.Pyramid }),
         ("Merry-go-round", () => new Settings { ViewMove = ViewMove.Circle, ViewAmount = 50, CubeCount = 4, CubeSize = 70, CubeMove = CubeMove.Circle, ExplodeAfter = 60, Scheme = "Neon" }),
         ("Hyperspace", () => new Settings { RainAngle = 90, RainSpeed = 400, RainLength = 200, RainBothWays = true, ViewMove = ViewMove.Spin, ColourCycle = 20 }),
         ("Party", () => new Settings { ColourCycle = 90, CubeCount = 6, CubeSize = 70, CubeMove = CubeMove.Wander, CubeSpeed = 250, BuildTime = 4, ExplodeAfter = 9, FloatTime = 12, ExplodePower = 200, RainTurn = 10, Glow = 180 }),

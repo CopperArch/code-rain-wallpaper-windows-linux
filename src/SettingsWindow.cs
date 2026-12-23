@@ -124,6 +124,7 @@ sealed class SettingsWindow : Form
         }
         Row(p, "Direction", arrows);
         foreach (var s in Settings.RainSliders) Slide(p, s);
+        foreach (var s in Settings.WaveSliders) Slide(p, s);
         Check(p, "Half the rain goes the other way", "RainBothWays", s => s.RainBothWays, (s, v) => s.RainBothWays = v);
         Check(p, "Tilt the letters to match the direction", "TiltLetters", s => s.TiltLetters, (s, v) => s.TiltLetters = v);
     }
@@ -136,7 +137,14 @@ sealed class SettingsWindow : Form
             ("Stay in place", CubeMove.Still), ("Bounce around the screen", CubeMove.Bounce), ("Go round in a circle", CubeMove.Circle), ("Figure of eight", CubeMove.FigureEight),
             ("Side to side", CubeMove.SideToSide), ("Up and down", CubeMove.UpDown), ("Wander", CubeMove.Wander),
         }, s => s.CubeMove, (s, v) => s.CubeMove = v);
-        foreach (var s in Settings.CubeSliders) Slide(p, s);
+        foreach (var s in Settings.CubeSliders)
+        {
+            Slide(p, s);
+            if (CubeOf(s.Id) is not int cube) continue;
+            OnlyIfThere(p, cube);
+            Choice(p, $"Shape of cube {cube + 1}", $"Cube{cube + 1}Shape", Enum.GetValues<CubeShape>().Select(k => (k.ToString(), k)).ToArray(), x => x.ShapeOf(cube), (x, v) => x.SetShape(cube, v));
+            OnlyIfThere(p, cube);
+        }
         Check(p, "Cubes and flying pieces bounce off each other", "CubesCollide", s => s.CubesCollide, (s, v) => s.CubesCollide = v);
         Check(p, "Cubes explode", "Explode", s => s.Explode, (s, v) => s.Explode = v);
         foreach (var s in Settings.BlastSliders) Slide(p, s);
@@ -375,12 +383,16 @@ sealed class SettingsWindow : Form
         p.Controls.Add(bar, 1, p.RowCount - 1);
         p.Controls.Add(value, 2, p.RowCount - 1);
         if (dice) Dice(p, x.Label, x.Id);
-        if (x.Id is ['C', 'u', 'b', 'e', var digit and >= '1' and <= '6', ..])
-        {
-            // only for cubes that are there
-            var row = Enumerable.Range(0, p.ColumnCount).Select(c => p.GetControlFromPosition(c, p.RowCount - 1)).OfType<Control>().ToArray();
-            refresh.Add(() => { foreach (var c in row) c.Visible = digit - '0' <= Now.CubeCount; });
-        }
+    }
+
+    /// Which cube a setting is for, if it is for just one.
+    static int? CubeOf(string id) => id is ['C', 'u', 'b', 'e', var digit and >= '1' and <= '6', ..] ? digit - '1' : null;
+
+    /// Hides the last row while there are fewer cubes.
+    void OnlyIfThere(TableLayoutPanel p, int cube)
+    {
+        var row = Enumerable.Range(0, p.ColumnCount).Select(c => p.GetControlFromPosition(c, p.RowCount - 1)).OfType<Control>().ToArray();
+        refresh.Add(() => { foreach (var c in row) c.Visible = cube < Now.CubeCount; });
     }
 
     void Check(TableLayoutPanel p, string text, string id, Func<Settings, bool> get, Action<Settings, bool> set, bool everywhere = false)

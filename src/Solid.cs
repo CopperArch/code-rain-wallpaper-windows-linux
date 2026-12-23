@@ -2,15 +2,17 @@ using System.Numerics;
 
 namespace CodeRain;
 
-/// A solid cube: it has weight, turns, and is knocked about by the others.
+/// A solid cube, or another shape: it has weight, turns, and is knocked about by the others.
 sealed class Body
 {
     public Vector3 Center, Velocity, Spin; // Spin points along the axis, in radians a second
     public Quaternion Turn = Quaternion.Identity;
+    public Shape Shape = Shape.Of(CubeShape.Cube);
     public float Half = 1;
 
-    public float Weight => Half * Half * Half;
-    Vector3 Local(Vector3 point) => Vector3.Transform(point - Center, Quaternion.Conjugate(Turn));
+    public float Weight => Half * Half * Half * Shape.Bulk;
+    Vector3 World(Vector3 point) => Center + Vector3.Transform(point * Half, Turn);
+    Vector3 Local(Vector3 point) => Vector3.Transform(point - Center, Quaternion.Conjugate(Turn)) / Half;
     public Vector3 SpeedAt(Vector3 arm) => Velocity + Vector3.Cross(Spin, arm);
 
     public void Rotate(float dt)
@@ -22,53 +24,75 @@ sealed class Body
     public void Push(Vector3 at, Vector3 push)
     {
         Velocity += push / Weight;
-        Spin += Vector3.Cross(at - Center, push) * (1.5f / (Weight * Half * Half));
+        Spin += Vector3.Cross(at - Center, push) * (1.5f / (Weight * Half * Half)); // all shapes are about as hard to turn as a cube of their weight
     }
 
     /// Whether two cubes touch. normal points from a to b; depth is how far they are inside each other along it.
     public static bool Touch(Body a, Body b, out Vector3 normal, out float depth)
     {
         normal = default; depth = float.MaxValue;
-        var between = b.Center - a.Center;
-        if (between.LengthSquared() > 3 * (a.Half + b.Half) * (a.Half + b.Half)) return false; // corners cannot reach
-        Span<Vector3> sides = stackalloc Vector3[6];
-        for (int i = 0; i < 6; i++)
-            sides[i] = Vector3.Transform((i % 3) switch { 0 => Vector3.UnitX, 1 => Vector3.UnitY, _ => Vector3.UnitZ }, i < 3 ? a.Turn : b.Turn);
-        // two boxes are apart exactly when one of these 15 directions shows a gap
-        for (int i = 0; i < 15; i++)
+        float reach = a.Shape.Reach * a.Half + b.Shape.Reach * b.Half;
+        if (Vector3.DistanceSquared(a.Center, b.Center) > reach * reach) return false; // corners cannot reach
+        Span<Vector3> cornersA = stackalloc Vector3[a.Shape.Corners.Length], cornersB = stackalloc Vector3[b.Shape.Corners.Length];
+        for (int i = 0; i < cornersA.Length; i++) cornersA[i] = a.World(a.Shape.Corners[i]);
+        for (int i = 0; i < cornersB.Length; i++) cornersB[i] = b.World(b.Shape.Corners[i]);
+
+        // two solid shapes are apart exactly when a direction one of their sides faces, or one square to an edge of both, shows a gap
+        foreach (var way in a.Shape.SideWays) if (!Overlap(Vector3.Transform(way, a.Turn), cornersA, cornersB, ref normal, ref depth)) return false;
+        foreach (var way in b.Shape.SideWays) if (!Overlap(Vector3.Transform(way, b.Turn), cornersA, cornersB, ref normal, ref depth)) return false;
+        Span<Vector3> edgesB = stackalloc Vector3[b.Shape.EdgeWays.Length];
+        for (int i = 0; i < edgesB.Length; i++) edgesB[i] = Vector3.Transform(b.Shape.EdgeWays[i], b.Turn);
+        foreach (var edge in a.Shape.EdgeWays)
         {
-            var way = i < 6 ? sides[i] : Vector3.Cross(sides[(i - 6) / 3], sides[3 + (i - 6) % 3]);
-            float length = way.Length();
-            if (length < 0.01f) continue; // parallel edges say nothing new
-            way /= length;
-            float reach = 0;
-            for (int k = 0; k < 6; k++) reach += MathF.Abs(Vector3.Dot(way, sides[k])) * (k < 3 ? a.Half : b.Half);
-            float along = Vector3.Dot(between, way), inside = reach - MathF.Abs(along);
-            if (inside <= 0) return false;
-            if (inside < depth) { depth = inside; normal = along < 0 ? -way : way; }
+            var edgeA = Vector3.Transform(edge, a.Turn);
+            foreach (var edgeB in edgesB)
+            {
+                var way = Vector3.Cross(edgeA, edgeB);
+                float length = way.Length();
+                if (length < 0.01f) continue; // parallel edges say nothing new
+                if (!Overlap(way / length, cornersA, cornersB, ref normal, ref depth)) return false;
+            }
         }
         return true;
+    }
+
+    /// False if there is a gap in this direction; otherwise keeps the direction with the least overlap.
+    static bool Overlap(Vector3 way, ReadOnlySpan<Vector3> a, ReadOnlySpan<Vector3> b, ref Vector3 normal, ref float depth)
+    {
+        var (lowA, highA) = Extent(way, a);
+        var (lowB, highB) = Extent(way, b);
+        float ahead = highA - lowB, behind = highB - lowA, inside = MathF.Min(ahead, behind);
+        if (inside <= 0) return false;
+        if (inside < depth) { depth = inside; normal = ahead <= behind ? way : -way; }
+        return true;
+    }
+
+    static (float Low, float High) Extent(Vector3 way, ReadOnlySpan<Vector3> corners)
+    {
+        float low = float.MaxValue, high = float.MinValue;
+        foreach (var corner in corners)
+        {
+            float along = Vector3.Dot(way, corner);
+            low = MathF.Min(low, along); high = MathF.Max(high, along);
+        }
+        return (low, high);
     }
 
     /// Adds up the ends of the parts of one cube's edges that are inside the other.
     static void EdgesInside(Body from, Body other, ref Vector3 sum, ref int count)
     {
-        for (int edge = 0; edge < 12; edge++)
+        foreach (var (a, b) in from.Shape.Edges)
         {
-            int along = edge / 4;
-            float p = (edge & 1) * 2 - 1, q = (edge & 2) - 1;
-            Vector3 one = default;
-            one[along] = -1; one[(along + 1) % 3] = p; one[(along + 2) % 3] = q;
-            var two = one; two[along] = 1;
-            one = from.Center + Vector3.Transform(one * from.Half, from.Turn);
-            two = from.Center + Vector3.Transform(two * from.Half, from.Turn);
+            Vector3 one = from.World(from.Shape.Corners[a]), two = from.World(from.Shape.Corners[b]);
             Vector3 start = other.Local(one), way = other.Local(two) - start;
             float low = 0, high = 1;
-            for (int i = 0; i < 3 && low <= high; i++)
+            foreach (var side in other.Shape.Sides)
             {
-                if (MathF.Abs(way[i]) < 1e-6f) { if (MathF.Abs(start[i]) > other.Half) high = -1; continue; }
-                float s = (-other.Half - start[i]) / way[i], e = (other.Half - start[i]) / way[i];
-                low = MathF.Max(low, MathF.Min(s, e)); high = MathF.Min(high, MathF.Max(s, e));
+                float room = side.Far - Vector3.Dot(side.Out, start), run = Vector3.Dot(side.Out, way);
+                if (run > 1e-6f) high = MathF.Min(high, room / run);
+                else if (run < -1e-6f) low = MathF.Max(low, room / run);
+                else if (room < 0) high = -1;
+                if (low > high) break;
             }
             if (low > high) continue;
             sum += 2 * one + (two - one) * (low + high); count += 2;
